@@ -8,10 +8,11 @@ use std::time::{Duration, Instant};
 
 use hexomux_proto::{
     connect_unix_stream, read_frame, write_frame, Capabilities, CellAttrs, CellContent, CellWidth,
-    Color, CursorShape, ErrorCode, FragmentReassembler, FrameFlags, FramedConn, Message,
-    ProtocolError, ScreenKind, SignalKind, SubscribeFlags, SubscriptionPriority, TerminalId,
-    TerminalModes, TerminalRef, TerminalState, DEFAULT_MAX_FRAME_PAYLOAD_LEN,
-    MIN_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION_V1,
+    Color, CursorShape, ErrorCode, FragmentReassembler, FrameFlags, FramedConn, Incarnation,
+    KeyCode, KeyEventKind, Message, Modifiers, ProtocolError, ScreenKind, SignalKind,
+    SubscribeFlags, SubscriptionPriority, TerminalId, TerminalModes, TerminalRef, TerminalState,
+    WaitStatus, DEFAULT_MAX_FRAME_PAYLOAD_LEN, MAX_PASTE_LEN, MIN_FRAME_PAYLOAD_LEN,
+    PROTOCOL_VERSION_V1,
 };
 use rustix::process::{kill_process, test_kill_process, Pid, Signal};
 
@@ -425,6 +426,26 @@ pub fn run_suite(cfg: &OracleConfig) -> Vec<CheckOutcome> {
         (
             "cli_lifecycle_and_clean_teardown",
             check_cli_lifecycle_and_clean_teardown,
+        ),
+        (
+            "interactive_shell_and_editor_input",
+            check_interactive_shell_and_editor_input,
+        ),
+        (
+            "interactive_ownership_and_observer_rejection",
+            check_interactive_ownership_and_observer_rejection,
+        ),
+        (
+            "stale_incarnation_respawn_and_close_races",
+            check_stale_incarnation_respawn_and_close_races,
+        ),
+        (
+            "safe_resize_propagation_to_all_viewers",
+            check_safe_resize_propagation_to_all_viewers,
+        ),
+        (
+            "programmatic_cli_send_capture_wait_while_sibling_focused",
+            check_programmatic_cli_send_capture_wait_while_sibling_focused,
         ),
     ];
 
@@ -1016,6 +1037,17 @@ fn check_soft_wrap_and_resize_reflow(cfg: &OracleConfig) -> Result<String, Strin
     while Instant::now() < deadline && !init_path.exists() {
         std::thread::sleep(Duration::from_millis(20));
     }
+    // Acquire interactive ownership before resizing tref2 (safe resize requires active interactive owner)
+    client.rpc(
+        &Message::Subscribe {
+            terminal_id: tref2.terminal_id,
+            incarnation: Some(tref2.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        None,
+    )?;
     client.rpc(
         &Message::Resize {
             terminal_ref: tref2,
@@ -1754,6 +1786,1514 @@ fn check_cli_lifecycle_and_clean_teardown(cfg: &OracleConfig) -> Result<String, 
     let _ = TerminalId(tid);
     Ok(
         "CLI create/list/attach/detach/signal/wait/respawn/close + zero-leak teardown verified"
+            .into(),
+    )
+}
+
+fn find_program_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn check_interactive_shell_and_editor_input(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("shell_editor")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+    let mut client =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+
+    // 1. Interactive shell: UTF-8 text, special keys, Ctrl+C interrupt, and bounded bracketed paste
+    let resp = client.rpc(
+        &Message::TerminalCreate {
+            cols: 80,
+            rows: 24,
+            argv: vec!["/bin/sh".into(), "-i".into()],
+            cwd: Some(ws.root.to_string_lossy().into_owned()),
+            env: vec![
+                ("PS1".into(), "HMX$ ".into()),
+                ("LC_ALL".into(), "C.UTF-8".into()),
+            ],
+        },
+        None,
+    )?;
+    let shell_ref = match resp {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected create resp, got {other:?}")),
+    };
+    let mut shell_grid = WireGrid::default();
+    client.rpc(
+        &Message::Subscribe {
+            terminal_id: shell_ref.terminal_id,
+            incarnation: Some(shell_ref.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        Some(&mut shell_grid),
+    )?;
+    client.wait_grid(&mut shell_grid, Duration::from_secs(4), |g| {
+        g.contains_text("HMX$")
+    })?;
+
+    // UTF-8 text + Enter key
+    client.rpc(
+        &Message::InputText {
+            terminal_ref: shell_ref,
+            text: "printf 'UTF8:%s\\n' 'café 漢字 🚀'".into(),
+        },
+        Some(&mut shell_grid),
+    )?;
+    client.rpc(
+        &Message::InputKey {
+            terminal_ref: shell_ref,
+            key: KeyCode::Enter,
+            modifiers: Modifiers::NONE,
+            event_kind: KeyEventKind::Press,
+        },
+        Some(&mut shell_grid),
+    )?;
+    client.wait_grid(&mut shell_grid, Duration::from_secs(4), |g| {
+        g.contains_text("UTF8:café 漢字 🚀")
+    })?;
+
+    // Ctrl+C modifier interrupts a running foreground `sleep 30`
+    client.rpc(
+        &Message::InputText {
+            terminal_ref: shell_ref,
+            text: "sleep 30".into(),
+        },
+        Some(&mut shell_grid),
+    )?;
+    client.rpc(
+        &Message::InputKey {
+            terminal_ref: shell_ref,
+            key: KeyCode::Enter,
+            modifiers: Modifiers::NONE,
+            event_kind: KeyEventKind::Press,
+        },
+        Some(&mut shell_grid),
+    )?;
+    std::thread::sleep(Duration::from_millis(120));
+    client.rpc(
+        &Message::InputKey {
+            terminal_ref: shell_ref,
+            key: KeyCode::Char('c'),
+            modifiers: Modifiers(Modifiers::CTRL),
+            event_kind: KeyEventKind::Press,
+        },
+        Some(&mut shell_grid),
+    )?;
+    client.rpc(
+        &Message::InputText {
+            terminal_ref: shell_ref,
+            text: "echo AFTER_CTRLC_OK".into(),
+        },
+        Some(&mut shell_grid),
+    )?;
+    client.rpc(
+        &Message::InputKey {
+            terminal_ref: shell_ref,
+            key: KeyCode::Enter,
+            modifiers: Modifiers::NONE,
+            event_kind: KeyEventKind::Press,
+        },
+        Some(&mut shell_grid),
+    )?;
+    client.wait_grid(&mut shell_grid, Duration::from_secs(4), |g| {
+        g.contains_text("AFTER_CTRLC_OK")
+    })?;
+
+    // Unsubscribe from shell_ref before creating/subscribing paste_ref on the same connection
+    client.rpc(
+        &Message::Unsubscribe {
+            terminal_id: shell_ref.terminal_id,
+        },
+        None,
+    )?;
+
+    // Bounded bracketed paste with breakout sanitization (\x1b[201~ and \x1b[200~ stripped)
+    // Expected sanitized bytes: "\x1b[200~" (6) + "LINE1\n" (6) + "SAFE_LINE2!!" (12) + "\x1b[201~" (6) = 30 bytes
+    let paste_out = ws.path("paste_capture.bin");
+    let paste_script = format!(
+        "stty raw -echo 2>/dev/null; printf '\\033[?2004hPASTE_READY\\r\\n'; dd bs=1 count=30 of='{}' 2>/dev/null; printf '\\033[?2004lPASTE_DONE\\r\\n'; stty sane 2>/dev/null",
+        paste_out.display()
+    );
+    let resp_p = client.rpc(
+        &Message::TerminalCreate {
+            cols: 80,
+            rows: 12,
+            argv: vec!["/bin/sh".into(), "-c".into(), paste_script],
+            cwd: Some(ws.root.to_string_lossy().into_owned()),
+            env: Vec::new(),
+        },
+        None,
+    )?;
+    let paste_ref = match resp_p {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected paste terminal resp, got {other:?}")),
+    };
+    let mut paste_grid = WireGrid::default();
+    client.rpc(
+        &Message::Subscribe {
+            terminal_id: paste_ref.terminal_id,
+            incarnation: Some(paste_ref.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        Some(&mut paste_grid),
+    )?;
+    client.wait_grid(&mut paste_grid, Duration::from_secs(4), |g| {
+        g.contains_text("PASTE_READY") && (g.modes.0 & TerminalModes::BRACKETED_PASTE) != 0
+    })?;
+
+    // Payload with embedded \x1b[201~ breakout attempt; sanitized length = 6 + 20 + 6 = 32 bytes
+    client.rpc(
+        &Message::InputPaste {
+            terminal_ref: paste_ref,
+            data: b"LINE1\n\x1b[201~SAFE_LINE2\x1b[200~!!".to_vec(),
+        },
+        Some(&mut paste_grid),
+    )?;
+    client.wait_grid(&mut paste_grid, Duration::from_secs(4), |g| {
+        g.contains_text("PASTE_DONE")
+    })?;
+    let captured_paste = fs::read(&paste_out).map_err(|e| format!("read paste_out: {e}"))?;
+    let expected_paste = b"\x1b[200~LINE1\nSAFE_LINE2!!\x1b[201~";
+    if captured_paste != expected_paste {
+        return Err(format!(
+            "bracketed paste mismatch: got {:?}, expected {:?}",
+            String::from_utf8_lossy(&captured_paste),
+            String::from_utf8_lossy(expected_paste)
+        ));
+    }
+
+    // Verify bounded paste ceiling at wire layer (> MAX_PASTE_LEN rejected)
+    let oversized = Message::InputPaste {
+        terminal_ref: shell_ref,
+        data: vec![b'A'; MAX_PASTE_LEN + 1],
+    };
+    if oversized.encode_payload().is_ok() {
+        return Err("expected oversized InputPaste (> MAX_PASTE_LEN) to be rejected".into());
+    }
+
+    client.rpc(
+        &Message::Unsubscribe {
+            terminal_id: paste_ref.terminal_id,
+        },
+        None,
+    )?;
+
+    // 2. Real terminal editor (vim preferred, nano fallback)
+    let edited_file = ws.path("edited.txt");
+    let (editor_label, editor_argv, use_vim) = if let Some(vim) = find_program_in_path("vim") {
+        (
+            "vim",
+            vec![
+                vim.to_string_lossy().into_owned(),
+                "-u".into(),
+                "NONE".into(),
+                "-N".into(),
+                "-n".into(),
+                "-c".into(),
+                "set backspace=indent,eol,start".into(),
+                edited_file.to_string_lossy().into_owned(),
+            ],
+            true,
+        )
+    } else if let Some(nano) = find_program_in_path("nano") {
+        (
+            "nano",
+            vec![
+                nano.to_string_lossy().into_owned(),
+                edited_file.to_string_lossy().into_owned(),
+            ],
+            false,
+        )
+    } else {
+        return Err("neither `vim` nor `nano` found on PATH".into());
+    };
+
+    let resp_ed = client.rpc(
+        &Message::TerminalCreate {
+            cols: 80,
+            rows: 24,
+            argv: editor_argv,
+            cwd: Some(ws.root.to_string_lossy().into_owned()),
+            env: vec![("TERM".into(), "xterm-256color".into())],
+        },
+        None,
+    )?;
+    let ed_ref = match resp_ed {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected editor create resp, got {other:?}")),
+    };
+    let mut ed_grid = WireGrid::default();
+    client.rpc(
+        &Message::Subscribe {
+            terminal_id: ed_ref.terminal_id,
+            incarnation: Some(ed_ref.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        Some(&mut ed_grid),
+    )?;
+    client.wait_grid(&mut ed_grid, Duration::from_secs(5), |g| {
+        g.screen == ScreenKind::Alternate
+    })?;
+
+    if use_vim {
+        // Enter insert mode, type UTF-8 + Backspace correction + paste + Escape + :wq + Enter
+        client.rpc(
+            &Message::InputKey {
+                terminal_ref: ed_ref,
+                key: KeyCode::Char('i'),
+                modifiers: Modifiers::NONE,
+                event_kind: KeyEventKind::Press,
+            },
+            Some(&mut ed_grid),
+        )?;
+        client.rpc(
+            &Message::InputText {
+                terminal_ref: ed_ref,
+                text: "Hello HexoMux café 漢字".into(),
+            },
+            Some(&mut ed_grid),
+        )?;
+        client.rpc(
+            &Message::InputKey {
+                terminal_ref: ed_ref,
+                key: KeyCode::Enter,
+                modifiers: Modifiers::NONE,
+                event_kind: KeyEventKind::Press,
+            },
+            Some(&mut ed_grid),
+        )?;
+        client.rpc(
+            &Message::InputText {
+                terminal_ref: ed_ref,
+                text: "EditXX".into(),
+            },
+            Some(&mut ed_grid),
+        )?;
+        for _ in 0..2 {
+            client.rpc(
+                &Message::InputKey {
+                    terminal_ref: ed_ref,
+                    key: KeyCode::Backspace,
+                    modifiers: Modifiers::NONE,
+                    event_kind: KeyEventKind::Press,
+                },
+                Some(&mut ed_grid),
+            )?;
+        }
+        client.rpc(
+            &Message::InputText {
+                terminal_ref: ed_ref,
+                text: "_OK".into(),
+            },
+            Some(&mut ed_grid),
+        )?;
+        client.rpc(
+            &Message::InputKey {
+                terminal_ref: ed_ref,
+                key: KeyCode::Enter,
+                modifiers: Modifiers::NONE,
+                event_kind: KeyEventKind::Press,
+            },
+            Some(&mut ed_grid),
+        )?;
+        client.rpc(
+            &Message::InputPaste {
+                terminal_ref: ed_ref,
+                data: "Pasted line 🚀".as_bytes().to_vec(),
+            },
+            Some(&mut ed_grid),
+        )?;
+        client.wait_grid(&mut ed_grid, Duration::from_secs(4), |g| {
+            g.contains_text("Pasted line")
+        })?;
+        client.rpc(
+            &Message::InputKey {
+                terminal_ref: ed_ref,
+                key: KeyCode::Escape,
+                modifiers: Modifiers::NONE,
+                event_kind: KeyEventKind::Press,
+            },
+            Some(&mut ed_grid),
+        )?;
+        client.rpc(
+            &Message::InputText {
+                terminal_ref: ed_ref,
+                text: ":wq".into(),
+            },
+            Some(&mut ed_grid),
+        )?;
+        client.rpc(
+            &Message::InputKey {
+                terminal_ref: ed_ref,
+                key: KeyCode::Enter,
+                modifiers: Modifiers::NONE,
+                event_kind: KeyEventKind::Press,
+            },
+            Some(&mut ed_grid),
+        )?;
+    } else {
+        // nano fallback
+        client.rpc(
+            &Message::InputText {
+                terminal_ref: ed_ref,
+                text: "Hello HexoMux café 漢字".into(),
+            },
+            Some(&mut ed_grid),
+        )?;
+        client.rpc(
+            &Message::InputKey {
+                terminal_ref: ed_ref,
+                key: KeyCode::Enter,
+                modifiers: Modifiers::NONE,
+                event_kind: KeyEventKind::Press,
+            },
+            Some(&mut ed_grid),
+        )?;
+        client.rpc(
+            &Message::InputText {
+                terminal_ref: ed_ref,
+                text: "Edit_OK".into(),
+            },
+            Some(&mut ed_grid),
+        )?;
+        client.rpc(
+            &Message::InputKey {
+                terminal_ref: ed_ref,
+                key: KeyCode::Enter,
+                modifiers: Modifiers::NONE,
+                event_kind: KeyEventKind::Press,
+            },
+            Some(&mut ed_grid),
+        )?;
+        client.rpc(
+            &Message::InputPaste {
+                terminal_ref: ed_ref,
+                data: "Pasted line 🚀".as_bytes().to_vec(),
+            },
+            Some(&mut ed_grid),
+        )?;
+        client.wait_grid(&mut ed_grid, Duration::from_secs(4), |g| {
+            g.contains_text("Pasted line")
+        })?;
+        // Ctrl+O, Enter, Ctrl+X
+        client.rpc(
+            &Message::InputKey {
+                terminal_ref: ed_ref,
+                key: KeyCode::Char('o'),
+                modifiers: Modifiers(Modifiers::CTRL),
+                event_kind: KeyEventKind::Press,
+            },
+            Some(&mut ed_grid),
+        )?;
+        client.rpc(
+            &Message::InputKey {
+                terminal_ref: ed_ref,
+                key: KeyCode::Enter,
+                modifiers: Modifiers::NONE,
+                event_kind: KeyEventKind::Press,
+            },
+            Some(&mut ed_grid),
+        )?;
+        client.rpc(
+            &Message::InputKey {
+                terminal_ref: ed_ref,
+                key: KeyCode::Char('x'),
+                modifiers: Modifiers(Modifiers::CTRL),
+                event_kind: KeyEventKind::Press,
+            },
+            Some(&mut ed_grid),
+        )?;
+    }
+
+    let wait_resp = client.rpc(
+        &Message::TerminalWait {
+            terminal_ref: ed_ref,
+            timeout_ms: 5000,
+        },
+        Some(&mut ed_grid),
+    )?;
+    match wait_resp {
+        Message::TerminalWaitResponse {
+            status: WaitStatus::Exited {
+                exit_code: Some(0), ..
+            },
+            ..
+        } => {}
+        other => return Err(format!("editor did not exit cleanly: {other:?}")),
+    }
+
+    let saved = fs::read_to_string(&edited_file)
+        .map_err(|e| format!("editor did not save {}: {e}", edited_file.display()))?;
+    if !saved.contains("Hello HexoMux café 漢字")
+        || !saved.contains("Edit_OK")
+        || !saved.contains("Pasted line 🚀")
+    {
+        return Err(format!("unexpected saved editor file content: {saved:?}"));
+    }
+
+    client.close_terminal(shell_ref)?;
+    client.close_terminal(paste_ref)?;
+    client.close_terminal(ed_ref)?;
+    daemon.stop_gracefully()?;
+    Ok(format!(
+        "interactive shell (UTF-8, Ctrl-C, sanitized bracketed paste) + real {editor_label} edit/save verified"
+    ))
+}
+
+fn check_interactive_ownership_and_observer_rejection(
+    cfg: &OracleConfig,
+) -> Result<String, String> {
+    let ws = TempWorkspace::new("ownership")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+
+    let log1 = ws.path("t1.log");
+    let log2 = ws.path("t2.log");
+    let mk_logger = |p: &Path| {
+        format!(
+            "stty -echo 2>/dev/null; printf 'LOG_READY\\n'; while IFS= read -r line; do printf '%s\\n' \"$line\" >> '{}'; printf 'GOT:%s\\n' \"$line\"; done",
+            p.display()
+        )
+    };
+
+    let mut owner_a =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let mut obs_b =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let mut obs_c =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let mut contender_d =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let mut unsub_e =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let mut owner_f =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+
+    let t1 = match owner_a.rpc(
+        &Message::TerminalCreate {
+            cols: 60,
+            rows: 16,
+            argv: vec!["/bin/sh".into(), "-c".into(), mk_logger(&log1)],
+            cwd: Some(ws.root.to_string_lossy().into_owned()),
+            env: Vec::new(),
+        },
+        None,
+    )? {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected t1 create resp, got {other:?}")),
+    };
+    let t2 = match owner_f.rpc(
+        &Message::TerminalCreate {
+            cols: 60,
+            rows: 16,
+            argv: vec!["/bin/sh".into(), "-c".into(), mk_logger(&log2)],
+            cwd: Some(ws.root.to_string_lossy().into_owned()),
+            env: Vec::new(),
+        },
+        None,
+    )? {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected t2 create resp, got {other:?}")),
+    };
+
+    // Owner A subscribes interactively to T1
+    let mut grid_a = WireGrid::default();
+    match owner_a.rpc(
+        &Message::Subscribe {
+            terminal_id: t1.terminal_id,
+            incarnation: Some(t1.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        Some(&mut grid_a),
+    )? {
+        Message::SubscribeResponse {
+            priority: SubscriptionPriority::High,
+            ..
+        } => {}
+        other => return Err(format!("expected owner A High priority, got {other:?}")),
+    }
+    owner_a.wait_grid(&mut grid_a, Duration::from_secs(4), |g| {
+        g.contains_text("LOG_READY")
+    })?;
+
+    // Owner F subscribes interactively to T2
+    let mut grid_f = WireGrid::default();
+    owner_f.rpc(
+        &Message::Subscribe {
+            terminal_id: t2.terminal_id,
+            incarnation: Some(t2.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        Some(&mut grid_f),
+    )?;
+    owner_f.wait_grid(&mut grid_f, Duration::from_secs(4), |g| {
+        g.contains_text("LOG_READY")
+    })?;
+
+    // Observer B: explicit READ_ONLY flag with High FPS
+    let mut grid_b = WireGrid::default();
+    obs_b.rpc(
+        &Message::Subscribe {
+            terminal_id: t1.terminal_id,
+            incarnation: Some(t1.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(
+                SubscribeFlags::REQUEST_INITIAL_SNAPSHOT | SubscribeFlags::READ_ONLY,
+            ),
+        },
+        Some(&mut grid_b),
+    )?;
+    obs_b.wait_grid(&mut grid_b, Duration::from_secs(4), |g| {
+        g.contains_text("LOG_READY")
+    })?;
+
+    // Observer C: Normal priority (non-owner observer)
+    let mut grid_c = WireGrid::default();
+    obs_c.rpc(
+        &Message::Subscribe {
+            terminal_id: t1.terminal_id,
+            incarnation: Some(t1.incarnation),
+            priority: SubscriptionPriority::Normal,
+            max_fps: 30,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        Some(&mut grid_c),
+    )?;
+
+    // Contender D requests High while A owns T1 -> MUST be downgraded to observer (Normal)!
+    let mut grid_d = WireGrid::default();
+    match contender_d.rpc(
+        &Message::Subscribe {
+            terminal_id: t1.terminal_id,
+            incarnation: Some(t1.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        Some(&mut grid_d),
+    )? {
+        Message::SubscribeResponse {
+            priority: SubscriptionPriority::Normal,
+            ..
+        } => {}
+        other => {
+            return Err(format!(
+                "expected contender D to be downgraded to Normal observer, got {other:?}"
+            ))
+        }
+    }
+
+    // All non-owners (B, C, D, unsubscribed E) MUST be rejected with ErrorCode::ReadOnly
+    for (label, peer) in [
+        ("obs_b", &mut obs_b),
+        ("obs_c", &mut obs_c),
+        ("contender_d", &mut contender_d),
+        ("unsub_e", &mut unsub_e),
+    ] {
+        for msg in [
+            Message::InputText {
+                terminal_ref: t1,
+                text: format!("REJECT_{label}\n"),
+            },
+            Message::InputKey {
+                terminal_ref: t1,
+                key: KeyCode::Enter,
+                modifiers: Modifiers::NONE,
+                event_kind: KeyEventKind::Press,
+            },
+            Message::InputPaste {
+                terminal_ref: t1,
+                data: format!("PASTE_{label}\n").into_bytes(),
+            },
+            Message::InputRaw {
+                terminal_ref: t1,
+                bytes: format!("RAW_{label}\n").into_bytes(),
+            },
+            Message::Resize {
+                terminal_ref: t1,
+                cols: 99,
+                rows: 33,
+                cell_width_px: 0,
+                cell_height_px: 0,
+            },
+        ] {
+            let code = peer.rpc_expect_error(&msg)?;
+            if code != ErrorCode::ReadOnly {
+                return Err(format!(
+                    "{label} expected ErrorCode::ReadOnly for {:?}, got {code:?}",
+                    msg.opcode()
+                ));
+            }
+        }
+    }
+
+    // Active owners A (T1) and F (T2) deliver cleanly with zero cross-terminal leakage
+    owner_a.rpc(
+        &Message::InputText {
+            terminal_ref: t1,
+            text: "OWNER_A_T1\n".into(),
+        },
+        Some(&mut grid_a),
+    )?;
+    owner_f.rpc(
+        &Message::InputText {
+            terminal_ref: t2,
+            text: "OWNER_F_T2\n".into(),
+        },
+        Some(&mut grid_f),
+    )?;
+    owner_a.wait_grid(&mut grid_a, Duration::from_secs(3), |g| {
+        g.contains_text("GOT:OWNER_A_T1")
+    })?;
+    obs_b.wait_grid(&mut grid_b, Duration::from_secs(3), |g| {
+        g.contains_text("GOT:OWNER_A_T1")
+    })?;
+    owner_f.wait_grid(&mut grid_f, Duration::from_secs(3), |g| {
+        g.contains_text("GOT:OWNER_F_T2")
+    })?;
+
+    let t1_bytes = fs::read_to_string(&log1).unwrap_or_default();
+    let t2_bytes = fs::read_to_string(&log2).unwrap_or_default();
+    if t1_bytes.trim() != "OWNER_A_T1" {
+        return Err(format!(
+            "T1 received unexpected/observer/cross-terminal input: {t1_bytes:?}"
+        ));
+    }
+    if t2_bytes.trim() != "OWNER_F_T2" {
+        return Err(format!(
+            "T2 received unexpected/cross-terminal input: {t2_bytes:?}"
+        ));
+    }
+
+    // Abruptly disconnect Owner A -> observer B MUST still remain ReadOnly (never auto-promoted!)
+    drop(owner_a);
+    std::thread::sleep(Duration::from_millis(120));
+    let still_ro = obs_b.rpc_expect_error(&Message::InputText {
+        terminal_ref: t1,
+        text: "STILL_BLOCKED\n".into(),
+    })?;
+    if still_ro != ErrorCode::ReadOnly {
+        return Err(format!(
+            "observer B was not kept ReadOnly after owner disconnect: {still_ro:?}"
+        ));
+    }
+    let still_ro_resize = obs_b.rpc_expect_error(&Message::Resize {
+        terminal_ref: t1,
+        cols: 70,
+        rows: 20,
+        cell_width_px: 0,
+        cell_height_px: 0,
+    })?;
+    if still_ro_resize != ErrorCode::ReadOnly {
+        return Err(format!(
+            "observer B resize not rejected after owner disconnect: {still_ro_resize:?}"
+        ));
+    }
+
+    // Fresh reconnect acquires ownership with ZERO implicit input replay
+    let mut owner_a2 =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let mut grid_a2 = WireGrid::default();
+    match owner_a2.rpc(
+        &Message::Subscribe {
+            terminal_id: t1.terminal_id,
+            incarnation: Some(t1.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        Some(&mut grid_a2),
+    )? {
+        Message::SubscribeResponse {
+            priority: SubscriptionPriority::High,
+            ..
+        } => {}
+        other => return Err(format!("expected reconnected owner High, got {other:?}")),
+    }
+    std::thread::sleep(Duration::from_millis(120));
+    let t1_after_reconnect = fs::read_to_string(&log1).unwrap_or_default();
+    if t1_after_reconnect.trim() != "OWNER_A_T1" {
+        return Err(format!(
+            "unexpected implicit input replay on reconnect: {t1_after_reconnect:?}"
+        ));
+    }
+
+    owner_a2.rpc(
+        &Message::InputText {
+            terminal_ref: t1,
+            text: "OWNER_A2_OK\n".into(),
+        },
+        Some(&mut grid_a2),
+    )?;
+    owner_a2.wait_grid(&mut grid_a2, Duration::from_secs(3), |g| {
+        g.contains_text("GOT:OWNER_A2_OK")
+    })?;
+
+    owner_a2.close_terminal(t1)?;
+    owner_f.close_terminal(t2)?;
+    daemon.stop_gracefully()?;
+    Ok("single owner + 3 observers + unsub rejection, zero cross-terminal leak, and zero reconnect replay verified".into())
+}
+
+fn check_stale_incarnation_respawn_and_close_races(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("stale_races")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+
+    let mut client =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+
+    // 1. Exited terminal rejects all INPUT_* and RESIZE with ErrorCode::TerminalExited
+    let exited_ref = match client.rpc(
+        &Message::TerminalCreate {
+            cols: 60,
+            rows: 16,
+            argv: vec!["/bin/sh".into(), "-c".into(), "exit 0".into()],
+            cwd: Some(ws.root.to_string_lossy().into_owned()),
+            env: Vec::new(),
+        },
+        None,
+    )? {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected create resp, got {other:?}")),
+    };
+    client.rpc(
+        &Message::Subscribe {
+            terminal_id: exited_ref.terminal_id,
+            incarnation: Some(exited_ref.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        None,
+    )?;
+    client.rpc(
+        &Message::TerminalWait {
+            terminal_ref: exited_ref,
+            timeout_ms: 4000,
+        },
+        None,
+    )?;
+    for msg in [
+        Message::InputText {
+            terminal_ref: exited_ref,
+            text: "nope\n".into(),
+        },
+        Message::InputKey {
+            terminal_ref: exited_ref,
+            key: KeyCode::Enter,
+            modifiers: Modifiers::NONE,
+            event_kind: KeyEventKind::Press,
+        },
+        Message::InputPaste {
+            terminal_ref: exited_ref,
+            data: b"nope".to_vec(),
+        },
+        Message::InputRaw {
+            terminal_ref: exited_ref,
+            bytes: b"nope".to_vec(),
+        },
+        Message::Resize {
+            terminal_ref: exited_ref,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 0,
+            cell_height_px: 0,
+        },
+    ] {
+        let code = client.rpc_expect_error(&msg)?;
+        if code != ErrorCode::TerminalExited {
+            return Err(format!(
+                "expected TerminalExited for {:?} on exited terminal, got {code:?}",
+                msg.opcode()
+            ));
+        }
+    }
+    client.close_terminal(exited_ref)?;
+
+    // 2. Concurrent respawn race: spam stale incarnation inputs while respawning across 4 incarnations
+    let mk_inc_cmd = |log_path: &Path, inc_num: u64| {
+        format!(
+            "stty -echo 2>/dev/null; printf 'INC_{inc_num}_READY\\n'; while IFS= read -r line; do printf '%s\\n' \"$line\" >> '{}'; done",
+            log_path.display()
+        )
+    };
+    let inc1_log = ws.path("inc_1.log");
+    let mut cur_ref = match client.rpc(
+        &Message::TerminalCreate {
+            cols: 60,
+            rows: 16,
+            argv: vec!["/bin/sh".into(), "-c".into(), mk_inc_cmd(&inc1_log, 1)],
+            cwd: Some(ws.root.to_string_lossy().into_owned()),
+            env: Vec::new(),
+        },
+        None,
+    )? {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected respawn base create, got {other:?}")),
+    };
+
+    let mut total_stale_rejected = 0usize;
+    for next_inc in 2..=5u64 {
+        let old_ref = cur_ref;
+        let sock_clone = sock.clone();
+        let stop_spam = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_clone = std::sync::Arc::clone(&stop_spam);
+
+        // Background spammer sends detached InputText tagged strictly with old_ref
+        let spammer = std::thread::spawn(move || -> Result<usize, String> {
+            let mut conn = OracleConn::connect(
+                &sock_clone,
+                Capabilities::ALL_V1,
+                DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+            )?;
+            let mut rejected = 0usize;
+            while !stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                let req_id = conn.alloc_id();
+                conn.conn
+                    .send_message(
+                        req_id,
+                        &Message::InputText {
+                            terminal_ref: old_ref,
+                            text: format!("STALE_INC_{}\n", old_ref.incarnation.0),
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                loop {
+                    let (rid, msg) = conn.conn.recv_message().map_err(|e| e.to_string())?;
+                    if rid != req_id {
+                        continue;
+                    }
+                    match msg {
+                        Message::Ok => break,
+                        Message::Error {
+                            code: ErrorCode::IncarnationMismatch,
+                            ..
+                        } => {
+                            rejected += 1;
+                            break;
+                        }
+                        Message::Error {
+                            code: ErrorCode::TerminalExited,
+                            ..
+                        } => break,
+                        other => {
+                            return Err(format!("unexpected spammer response: {other:?}"));
+                        }
+                    }
+                }
+            }
+            Ok(rejected)
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        let next_log = ws.path(&format!("inc_{next_inc}.log"));
+        let new_info = match client.rpc(
+            &Message::TerminalRespawn {
+                terminal_ref: old_ref,
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    mk_inc_cmd(&next_log, next_inc),
+                ],
+                cwd: Some(ws.root.to_string_lossy().into_owned()),
+                env: Vec::new(),
+            },
+            None,
+        )? {
+            Message::TerminalRespawnResponse { info } => info,
+            other => return Err(format!("expected respawn resp, got {other:?}")),
+        };
+        if new_info.terminal_ref.incarnation != Incarnation(next_inc) {
+            return Err(format!(
+                "unexpected incarnation: {:?}",
+                new_info.terminal_ref
+            ));
+        }
+
+        // Let spammer keep firing stale requests briefly after respawn
+        std::thread::sleep(Duration::from_millis(40));
+        stop_spam.store(true, std::sync::atomic::Ordering::SeqCst);
+        let rejected = spammer
+            .join()
+            .map_err(|_| "spammer thread panicked".to_string())??;
+        total_stale_rejected += rejected;
+
+        // Explicit post-respawn checks on ALL input/resize opcodes with old_ref
+        for msg in [
+            Message::InputText {
+                terminal_ref: old_ref,
+                text: "LATE_STALE\n".into(),
+            },
+            Message::InputKey {
+                terminal_ref: old_ref,
+                key: KeyCode::Enter,
+                modifiers: Modifiers::NONE,
+                event_kind: KeyEventKind::Press,
+            },
+            Message::InputPaste {
+                terminal_ref: old_ref,
+                data: b"LATE_PASTE".to_vec(),
+            },
+            Message::InputRaw {
+                terminal_ref: old_ref,
+                bytes: b"LATE_RAW".to_vec(),
+            },
+            Message::Resize {
+                terminal_ref: old_ref,
+                cols: 90,
+                rows: 30,
+                cell_width_px: 0,
+                cell_height_px: 0,
+            },
+        ] {
+            let code = client.rpc_expect_error(&msg)?;
+            if code != ErrorCode::IncarnationMismatch {
+                return Err(format!(
+                    "expected IncarnationMismatch on stale {:?}, got {code:?}",
+                    msg.opcode()
+                ));
+            }
+        }
+
+        // Wait briefly and verify ZERO stale bytes ever landed in the new incarnation!
+        std::thread::sleep(Duration::from_millis(60));
+        if let Ok(leaked) = fs::read_to_string(&next_log) {
+            if !leaked.is_empty() {
+                return Err(format!(
+                    "VIOLATION: stale bytes leaked into incarnation {next_inc}: {leaked:?}"
+                ));
+            }
+        }
+        cur_ref = new_info.terminal_ref;
+    }
+
+    // 3. Concurrent close race: spam input while closing terminal -> TerminalNotFound, zero panic/hang
+    let close_ref = cur_ref;
+    let sock_clone = sock.clone();
+    let stop_close = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_close_clone = std::sync::Arc::clone(&stop_close);
+    let close_spammer = std::thread::spawn(move || -> Result<usize, String> {
+        let mut conn = OracleConn::connect(
+            &sock_clone,
+            Capabilities::ALL_V1,
+            DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+        )?;
+        let mut not_found = 0usize;
+        while !stop_close_clone.load(std::sync::atomic::Ordering::Relaxed) {
+            let req_id = conn.alloc_id();
+            conn.conn
+                .send_message(
+                    req_id,
+                    &Message::InputText {
+                        terminal_ref: close_ref,
+                        text: "CLOSE_RACE\n".into(),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            loop {
+                let (rid, msg) = conn.conn.recv_message().map_err(|e| e.to_string())?;
+                if rid != req_id {
+                    continue;
+                }
+                match msg {
+                    Message::Ok => break,
+                    Message::Error {
+                        code: ErrorCode::TerminalNotFound | ErrorCode::TerminalExited,
+                        ..
+                    } => {
+                        not_found += 1;
+                        break;
+                    }
+                    other => {
+                        return Err(format!("unexpected close-race response: {other:?}"));
+                    }
+                }
+            }
+        }
+        Ok(not_found)
+    });
+
+    std::thread::sleep(Duration::from_millis(15));
+    client.close_terminal(close_ref)?;
+    std::thread::sleep(Duration::from_millis(40));
+    stop_close.store(true, std::sync::atomic::Ordering::SeqCst);
+    let close_rejected = close_spammer
+        .join()
+        .map_err(|_| "close spammer panicked".to_string())??;
+
+    // Post-close input & resize must cleanly return TerminalNotFound
+    let after_close = client.rpc_expect_error(&Message::InputText {
+        terminal_ref: close_ref,
+        text: "AFTER_CLOSE\n".into(),
+    })?;
+    if after_close != ErrorCode::TerminalNotFound {
+        return Err(format!(
+            "expected TerminalNotFound after close, got {after_close:?}"
+        ));
+    }
+
+    // Daemon remains healthy
+    let pong = client.rpc(
+        &Message::Ping {
+            nonce: 123,
+            timestamp_us: 0,
+        },
+        None,
+    )?;
+    if !matches!(pong, Message::Pong { nonce: 123, .. }) {
+        return Err(format!("daemon unhealthy after close race: {pong:?}"));
+    }
+
+    daemon.stop_gracefully()?;
+    Ok(format!(
+        "exited rejection + 4 respawn races (stale_rejected={total_stale_rejected}, zero leak) + close race (rejected={close_rejected}) verified"
+    ))
+}
+
+fn check_safe_resize_propagation_to_all_viewers(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("safe_resize")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+
+    let size_file = ws.path("pty_size.txt");
+    let winch_script = format!(
+        "trap 'stty size > \"{}\"; printf \"SIZE:%s\\r\\n\" \"$(stty size)\"' WINCH; stty size > \"{}\"; printf \"INIT:%s\\r\\n\" \"$(stty size)\"; while :; do sleep 5 & wait; done",
+        size_file.display(),
+        size_file.display()
+    );
+
+    let mut owner_a =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let mut obs_b =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let mut obs_c =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+
+    let tref = match owner_a.rpc(
+        &Message::TerminalCreate {
+            cols: 60,
+            rows: 16,
+            argv: vec!["/bin/sh".into(), "-c".into(), winch_script],
+            cwd: Some(ws.root.to_string_lossy().into_owned()),
+            env: Vec::new(),
+        },
+        None,
+    )? {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected create resp, got {other:?}")),
+    };
+
+    let mut grid_a = WireGrid::default();
+    let mut grid_b = WireGrid::default();
+    let mut grid_c = WireGrid::default();
+
+    owner_a.rpc(
+        &Message::Subscribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        Some(&mut grid_a),
+    )?;
+    obs_b.rpc(
+        &Message::Subscribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(
+                SubscribeFlags::REQUEST_INITIAL_SNAPSHOT | SubscribeFlags::READ_ONLY,
+            ),
+        },
+        Some(&mut grid_b),
+    )?;
+    obs_c.rpc(
+        &Message::Subscribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            priority: SubscriptionPriority::Low,
+            max_fps: 10,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        Some(&mut grid_c),
+    )?;
+
+    owner_a.wait_grid(&mut grid_a, Duration::from_secs(4), |g| {
+        g.contains_text("INIT:16 60")
+    })?;
+    obs_b.wait_grid(&mut grid_b, Duration::from_secs(4), |g| {
+        g.contains_text("INIT:16 60")
+    })?;
+    obs_c.wait_grid(&mut grid_c, Duration::from_secs(4), |g| {
+        g.contains_text("INIT:16 60")
+    })?;
+
+    // Observers B & C MUST NOT be able to resize the terminal
+    for (name, obs) in [("obs_b", &mut obs_b), ("obs_c", &mut obs_c)] {
+        let code = obs.rpc_expect_error(&Message::Resize {
+            terminal_ref: tref,
+            cols: 111,
+            rows: 33,
+            cell_width_px: 0,
+            cell_height_px: 0,
+        })?;
+        if code != ErrorCode::ReadOnly {
+            return Err(format!("{name} resize expected ReadOnly, got {code:?}"));
+        }
+    }
+    let still_init = fs::read_to_string(&size_file).unwrap_or_default();
+    if still_init.trim() != "16 60" {
+        return Err(format!("observer resize altered PTY size: {still_init:?}"));
+    }
+
+    // Owner A resizes 60x16 -> 104x34 -> propagates atomic snapshot to A, B, and low-FPS C!
+    let snap_a0 = grid_a.snapshots_received;
+    let snap_b0 = grid_b.snapshots_received;
+    let snap_c0 = grid_c.snapshots_received;
+    owner_a.rpc(
+        &Message::Resize {
+            terminal_ref: tref,
+            cols: 104,
+            rows: 34,
+            cell_width_px: 0,
+            cell_height_px: 0,
+        },
+        Some(&mut grid_a),
+    )?;
+    owner_a.wait_grid(&mut grid_a, Duration::from_secs(4), |g| {
+        g.cols == 104
+            && g.rows == 34
+            && g.snapshots_received > snap_a0
+            && g.contains_text("SIZE:34 104")
+    })?;
+    obs_b.wait_grid(&mut grid_b, Duration::from_secs(4), |g| {
+        g.cols == 104
+            && g.rows == 34
+            && g.snapshots_received > snap_b0
+            && g.contains_text("SIZE:34 104")
+    })?;
+    obs_c.wait_grid(&mut grid_c, Duration::from_secs(4), |g| {
+        g.cols == 104
+            && g.rows == 34
+            && g.snapshots_received > snap_c0
+            && g.contains_text("SIZE:34 104")
+    })?;
+
+    // Owner A shrinks 104x34 -> 50x14 -> propagates cleanly to all 3 viewers
+    owner_a.rpc(
+        &Message::Resize {
+            terminal_ref: tref,
+            cols: 50,
+            rows: 14,
+            cell_width_px: 0,
+            cell_height_px: 0,
+        },
+        Some(&mut grid_a),
+    )?;
+    owner_a.wait_grid(&mut grid_a, Duration::from_secs(4), |g| {
+        g.cols == 50 && g.rows == 14 && g.contains_text("SIZE:14 50")
+    })?;
+    obs_b.wait_grid(&mut grid_b, Duration::from_secs(4), |g| {
+        g.cols == 50 && g.rows == 14 && g.contains_text("SIZE:14 50")
+    })?;
+    obs_c.wait_grid(&mut grid_c, Duration::from_secs(4), |g| {
+        g.cols == 50 && g.rows == 14 && g.contains_text("SIZE:14 50")
+    })?;
+
+    owner_a.close_terminal(tref)?;
+    daemon.stop_gracefully()?;
+    Ok("observer resizes rejected (ReadOnly); owner resize 60x16->104x34->50x14 + SIGWINCH propagated to all 3 viewers".into())
+}
+
+fn check_programmatic_cli_send_capture_wait_while_sibling_focused(
+    cfg: &OracleConfig,
+) -> Result<String, String> {
+    let ws = TempWorkspace::new("cli_prog")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let focus_log = ws.path("focus.log");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+
+    let run_cli = |args: &[&str]| -> Result<String, String> {
+        let out = Command::new(&cfg.cli_bin)
+            .arg("--socket")
+            .arg(&sock)
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to run hexomux {:?}: {e}", args))?;
+        if !out.status.success() {
+            return Err(format!(
+                "hexomux {:?} failed ({}): {}",
+                args,
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let run_cli_expect_fail = |args: &[&str]| -> Result<String, String> {
+        let out = Command::new(&cfg.cli_bin)
+            .arg("--socket")
+            .arg(&sock)
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to run hexomux {:?}: {e}", args))?;
+        if out.status.success() {
+            return Err(format!(
+                "expected hexomux {:?} to fail, but it succeeded",
+                args
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+
+    // 1. Create T_FOCUS (focused terminal), T_DETACHED (programmatic target), T_FLOOD (noisy sibling)
+    let focus_cmd = format!(
+        "stty -echo 2>/dev/null; printf 'FOCUS_LIVE\\n'; while IFS= read -r line; do printf '%s\\n' \"$line\" >> '{}'; done",
+        focus_log.display()
+    );
+    let t_focus_json: serde_json::Value = serde_json::from_str(&run_cli(&[
+        "create", "--cols", "80", "--rows", "24", "--json", "--", "/bin/sh", "-c", &focus_cmd,
+    ])?)
+    .map_err(|e| e.to_string())?;
+    let t_focus = t_focus_json["terminal_id"]
+        .as_u64()
+        .ok_or("missing focus tid")?
+        .to_string();
+
+    let t_det_json: serde_json::Value = serde_json::from_str(&run_cli(&[
+        "create",
+        "--cols",
+        "80",
+        "--rows",
+        "24",
+        "--env",
+        "PS1=DET$ ",
+        "--json",
+        "--",
+        "/bin/sh",
+        "-i",
+    ])?)
+    .map_err(|e| e.to_string())?;
+    let t_det = t_det_json["terminal_id"]
+        .as_u64()
+        .ok_or("missing detached tid")?
+        .to_string();
+
+    let flood_cmd = "i=0; while :; do i=$((i+1)); printf '\\033[38;2;255;120;40mFLOOD_%06d\\033[0m\\r\\n' \"$i\"; done";
+    let t_flood_json: serde_json::Value = serde_json::from_str(&run_cli(&[
+        "create", "--cols", "80", "--rows", "24", "--json", "--", "/bin/sh", "-c", flood_cmd,
+    ])?)
+    .map_err(|e| e.to_string())?;
+    let t_flood = t_flood_json["terminal_id"]
+        .as_u64()
+        .ok_or("missing flood tid")?
+        .to_string();
+
+    // 2. Keep T_FOCUS interactively attached + attach a read-only observer simultaneously!
+    let mut focus_attach = Command::new(&cfg.cli_bin)
+        .arg("--socket")
+        .arg(&sock)
+        .args(["attach", &t_focus])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn focus attach: {e}"))?;
+
+    let attach_dir = sock.parent().unwrap_or(&ws.root).join("attached");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if fs::read_dir(&attach_dir)
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let mut focus_obs = Command::new(&cfg.cli_bin)
+        .arg("--socket")
+        .arg(&sock)
+        .args(["attach", "--read-only", &t_focus])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn focus observer: {e}"))?;
+
+    // A second interactive attach to T_FOCUS MUST fail cleanly!
+    let second_attach_err = run_cli_expect_fail(&["attach", &t_focus])?;
+    if !second_attach_err.contains("ReadOnly") && !second_attach_err.contains("interactive owner") {
+        return Err(format!(
+            "unexpected error on second interactive attach: {second_attach_err}"
+        ));
+    }
+
+    // `hexomux send` against interactively focused T_FOCUS MUST fail with ReadOnly (zero bytes leaked!)
+    let bad_send_err = run_cli_expect_fail(&["send", &t_focus, "UNAUTHORIZED", "--enter"])?;
+    if !bad_send_err.contains("ReadOnly") {
+        return Err(format!(
+            "expected ReadOnly on send to focused terminal, got: {bad_send_err}"
+        ));
+    }
+
+    // `hexomux capture` against interactively focused T_FOCUS MUST succeed as a read-only observer!
+    run_cli(&[
+        "wait",
+        &t_focus,
+        "--text",
+        "FOCUS_LIVE",
+        "--timeout-ms",
+        "4000",
+    ])?;
+    let focus_cap = run_cli(&["capture", &t_focus])?;
+    if !focus_cap.contains("FOCUS_LIVE") {
+        return Err(format!(
+            "capture of focused terminal missing text: {focus_cap:?}"
+        ));
+    }
+
+    // 3. While T_FOCUS stays interactively owned and T_FLOOD floods continuously, drive T_DETACHED!
+    run_cli(&["wait", &t_det, "--text", "DET$", "--timeout-ms", "4000"])?;
+    run_cli(&[
+        "send",
+        &t_det,
+        "printf 'CLI_UTF8:%s\\n' 'café 漢字 🚀'",
+        "--enter",
+    ])?;
+    let wait_text_json: serde_json::Value = serde_json::from_str(&run_cli(&[
+        "wait",
+        &t_det,
+        "--text",
+        "CLI_UTF8:café 漢字 🚀",
+        "--timeout-ms",
+        "5000",
+        "--json",
+    ])?)
+    .map_err(|e| e.to_string())?;
+    if wait_text_json["status"].as_str() != Some("matched") {
+        return Err(format!(
+            "expected wait --text matched, got {wait_text_json}"
+        ));
+    }
+
+    let cap_json: serde_json::Value =
+        serde_json::from_str(&run_cli(&["capture", &t_det, "--json"])?)
+            .map_err(|e| e.to_string())?;
+    if !cap_json["text"]
+        .as_str()
+        .unwrap_or("")
+        .contains("CLI_UTF8:café 漢字 🚀")
+        || cap_json["cols"].as_u64() != Some(80)
+        || cap_json["rows"].as_u64() != Some(24)
+    {
+        return Err(format!("unexpected capture --json output: {cap_json}"));
+    }
+
+    // Programmatic --key ctrl-c interrupts a sleep in detached terminal
+    run_cli(&["send", &t_det, "sleep 30", "--enter"])?;
+    std::thread::sleep(Duration::from_millis(100));
+    run_cli(&["send", &t_det, "--key", "ctrl-c"])?;
+    run_cli(&["send", &t_det, "echo DET_CTRLC_OK", "--enter"])?;
+    run_cli(&[
+        "wait",
+        &t_det,
+        "--text",
+        "DET_CTRLC_OK",
+        "--timeout-ms",
+        "4000",
+    ])?;
+
+    // Stale incarnation on `hexomux send` fails cleanly
+    let stale_err =
+        run_cli_expect_fail(&["send", &t_det, "--incarnation", "999", "NOPE", "--enter"])?;
+    if !stale_err.contains("IncarnationMismatch") {
+        return Err(format!(
+            "expected IncarnationMismatch on stale CLI send, got: {stale_err}"
+        ));
+    }
+
+    // Exit detached terminal with code 7 and verify `hexomux wait`
+    run_cli(&["send", &t_det, "exit 7", "--enter"])?;
+    let wait_exit: serde_json::Value = serde_json::from_str(&run_cli(&[
+        "wait",
+        &t_det,
+        "--timeout-ms",
+        "5000",
+        "--json",
+    ])?)
+    .map_err(|e| e.to_string())?;
+    if wait_exit["status"].as_str() != Some("exited") || wait_exit["exit_code"].as_i64() != Some(7)
+    {
+        return Err(format!("expected exit_code=7, got {wait_exit}"));
+    }
+
+    // Confirm ZERO unauthorized bytes ever landed in T_FOCUS while it stayed interactively focused!
+    if let Ok(leaked) = fs::read_to_string(&focus_log) {
+        if !leaked.is_empty() {
+            return Err(format!(
+                "unauthorized bytes reached focused T_FOCUS: {leaked:?}"
+            ));
+        }
+    }
+
+    // Confirm focus_attach and focus_obs are still alive, then detach cleanly
+    if !matches!(focus_attach.try_wait(), Ok(None)) {
+        return Err("interactive attach on T_FOCUS exited unexpectedly".into());
+    }
+    if !matches!(focus_obs.try_wait(), Ok(None)) {
+        return Err("read-only observer on T_FOCUS exited unexpectedly".into());
+    }
+    run_cli(&["detach", &t_focus])?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let a_done = matches!(focus_attach.try_wait(), Ok(Some(_)));
+        let b_done = matches!(focus_obs.try_wait(), Ok(Some(_)));
+        if a_done && b_done {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = focus_attach.kill();
+    let _ = focus_attach.wait();
+    let _ = focus_obs.kill();
+    let _ = focus_obs.wait();
+
+    run_cli(&["close", &t_focus, "--force"])?;
+    run_cli(&["close", &t_det, "--force"])?;
+    run_cli(&["close", &t_flood, "--force"])?;
+    daemon.stop_gracefully()?;
+    Ok(
+        "CLI send/capture/wait against detached terminal while sibling focused + flooding verified"
             .into(),
     )
 }

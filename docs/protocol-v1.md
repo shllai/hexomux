@@ -180,7 +180,7 @@ Rules:
 
 | Opcode | Name | Dir | Payload Fields |
 | --- | --- | --- | --- |
-| `0x0201` | `SUBSCRIBE` | C→S | `terminal_id: u64`, `incarnation: Option<u64>`, `priority: u8` (`0=High, 1=Normal, 2=Low, 3=Paused`), `max_fps: u16` (`0`=default), `flags: u16` (`0x1=REQUEST_INITIAL_SNAPSHOT`, `0x2=INCLUDE_EVENTS`) |
+| `0x0201` | `SUBSCRIBE` | C→S | `terminal_id: u64`, `incarnation: Option<u64>`, `priority: u8` (`0=High, 1=Normal, 2=Low, 3=Paused`), `max_fps: u16` (`0`=default), `flags: u16` (`0x1=REQUEST_INITIAL_SNAPSHOT`, `0x2=INCLUDE_EVENTS`, `0x4=READ_ONLY`) |
 | `0x0202` | `SUBSCRIBE_RESPONSE` | S→C | `terminal_ref: TerminalRef`, `priority: u8`, `effective_max_fps: u16` |
 | `0x0203` | `UNSUBSCRIBE` | C→S | `terminal_id: u64` |
 | `0x0204` | `RESYNC` | C→S | `terminal_ref: TerminalRef`, `last_seen_seq: u64` *(server replies `OK` + atomic `GRID_SNAPSHOT`)* |
@@ -235,6 +235,12 @@ Rules:
 | `0x0404` | `INPUT_RAW` | C→S | `terminal_ref: TerminalRef`, `bytes: bytes_u32(<=64 KiB)` |
 | `0x0405` | `RESIZE` | C→S | `terminal_ref: TerminalRef`, `cols: u16`, `rows: u16`, `cell_width_px: u16`, `cell_height_px: u16` |
 
+**Interactive Ownership & Safe Resize Rules:**
+- Each terminal allows at most **one active interactive owner** and unlimited **read-only observers**.
+- Subscribing with `priority = High` and without `READ_ONLY` (`0x0004`) acquires interactive ownership if the terminal currently has no owner; otherwise the subscriber is admitted as a read-only observer (reflected by a downgraded `priority` in `SUBSCRIBE_RESPONSE`).
+- Subscribing with `READ_ONLY` (`0x0004`) or `priority != High` always subscribes as a read-only observer and never acquires interactive ownership.
+- Servers recheck `terminal_id`, `incarnation`, running state, and ownership at dispatch time. `INPUT_*` and `RESIZE` from read-only observers or non-owners (when an interactive owner is active) are rejected with `ErrorCode::ReadOnly`. `RESIZE` is accepted **only** from the active interactive owner and propagates an atomic `GRID_SNAPSHOT` to all viewers. Unsubscribed programmatic `INPUT_*` is permitted only against detached terminals (no active interactive owner). No buffered input is ever replayed on reconnect.
+
 ### 7.6 Capability-Gated Scrollback History (`0x0501..=0x0502`, requires `CAP_SCROLLBACK`)
 
 | Opcode | Name | Dir | Payload Fields |
@@ -274,6 +280,7 @@ Rules:
 | `8` | `InvalidArgument` | Parameter failed validation |
 | `9` | `LimitExceeded` | Resource or size bound exceeded |
 | `10` | `TerminalExited` | Operation requires a running terminal |
+| `11` | `ReadOnly` | Client is a read-only observer or not the active interactive owner |
 
 ---
 

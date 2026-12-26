@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -61,6 +61,7 @@ struct DaemonState {
     max_frame_payload_len: u32,
     default_fps: u16,
     server_instance_id: u64,
+    next_client_id: AtomicU64,
     shutdown: AtomicBool,
     shutdown_notify: Notify,
 }
@@ -230,6 +231,7 @@ async fn init_daemon(
             .clamp(MIN_FRAME_PAYLOAD_LEN, MAX_FRAME_PAYLOAD_LEN),
         default_fps: config.default_fps.max(1),
         server_instance_id,
+        next_client_id: AtomicU64::new(1),
         shutdown: AtomicBool::new(false),
         shutdown_notify: Notify::new(),
     });
@@ -426,6 +428,7 @@ struct ClientSub {
     handle: Arc<TerminalHandle>,
     incarnation: Incarnation,
     priority: SubscriptionPriority,
+    explicit_read_only: bool,
     max_fps: u16,
     last_sent_seq: u64,
     last_sent_at: Instant,
@@ -571,6 +574,7 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
     }
 
     // 2. Active session: separate high-priority control writer & subscription grid streamer
+    let client_id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
     let (ctrl_tx, ctrl_rx) = mpsc::channel::<(u32, Message)>(256);
     let subs: Arc<Mutex<HashMap<TerminalId, ClientSub>>> = Arc::new(Mutex::new(HashMap::new()));
     let wake_writer = Arc::new(Notify::new());
@@ -685,6 +689,7 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
         };
 
         handle_request(
+            client_id,
             request_id,
             msg,
             negotiated_caps,
@@ -694,6 +699,17 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
             &ctrl_tx,
         )
         .await;
+    }
+
+    // Release interactive ownership & observer registrations on disconnect (clean or abrupt)
+    let subscribed_handles: Vec<Arc<TerminalHandle>> = {
+        let mut guard = subs.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain().map(|(_, sub)| sub.handle).collect()
+    };
+    for handle in subscribed_handles {
+        let _ = handle
+            .send_cmd(TerminalCmd::UnregisterSubscriber { client_id })
+            .await;
     }
 
     client_closed.store(true, Ordering::SeqCst);
@@ -774,8 +790,11 @@ async fn writer_loop(
                     continue;
                 }
 
+                // Mandatory atomic snapshots (resize, alt-screen switch, respawn) bypass FPS pacing
+                // so updated dimensions propagate immediately to all viewers.
+                let urgent_snap = force_snap || base_seq == 0 || base_seq < grid.snapshot_seq;
                 let elapsed = now.duration_since(sub.last_sent_at);
-                if !force_snap && elapsed < min_interval {
+                if !urgent_snap && elapsed < min_interval {
                     let wait = min_interval - elapsed;
                     if wait < next_wake {
                         next_wake = wait;
@@ -922,7 +941,9 @@ async fn send_err(
         .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_request(
+    client_id: u64,
     request_id: u32,
     msg: Message,
     negotiated_caps: Capabilities,
@@ -1473,6 +1494,27 @@ async fn handle_request(
                 }
             }
 
+            let explicit_read_only = flags.is_read_only();
+            let request_interactive = priority == SubscriptionPriority::High && !explicit_read_only;
+            let (own_tx, own_rx) = oneshot::channel();
+            if let Err((code, detail)) = handle
+                .send_cmd(TerminalCmd::RegisterSubscriber {
+                    client_id,
+                    request_interactive,
+                    reply: own_tx,
+                })
+                .await
+            {
+                send_err(ctrl_tx, request_id, code, Some(tref), detail).await;
+                return;
+            }
+            let granted_owner = own_rx.await.unwrap_or(false);
+            let effective_priority = if request_interactive && !granted_owner {
+                SubscriptionPriority::Normal
+            } else {
+                priority
+            };
+
             let effective_fps = if max_fps == 0 {
                 state.default_fps
             } else {
@@ -1493,7 +1535,8 @@ async fn handle_request(
                     ClientSub {
                         handle: Arc::clone(&handle),
                         incarnation: tref.incarnation,
-                        priority,
+                        priority: effective_priority,
+                        explicit_read_only,
                         max_fps: effective_fps,
                         last_sent_seq: initial_snap.as_ref().map_or(0, |(seq, _)| *seq),
                         last_sent_at: Instant::now(),
@@ -1508,7 +1551,7 @@ async fn handle_request(
                     request_id,
                     Message::SubscribeResponse {
                         terminal_ref: tref,
-                        priority,
+                        priority: effective_priority,
                         effective_max_fps: effective_fps,
                     },
                 ))
@@ -1521,9 +1564,16 @@ async fn handle_request(
         }
 
         Message::Unsubscribe { terminal_id } => {
-            subs.lock()
+            let removed = subs
+                .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&terminal_id);
+            if let Some(sub) = removed {
+                let _ = sub
+                    .handle
+                    .send_cmd(TerminalCmd::UnregisterSubscriber { client_id })
+                    .await;
+            }
             let _ = ctrl_tx.send((request_id, Message::Ok)).await;
         }
 
@@ -1578,26 +1628,13 @@ async fn handle_request(
             priority,
             max_fps,
         } => {
-            let updated = {
-                let mut s_guard = subs.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(sub) = s_guard.get_mut(&terminal_id) {
-                    let was_paused = sub.priority == SubscriptionPriority::Paused;
-                    sub.priority = priority;
-                    if max_fps > 0 {
-                        sub.max_fps = max_fps;
-                    }
-                    if was_paused && priority != SubscriptionPriority::Paused {
-                        sub.force_snapshot = true;
-                    }
-                    true
-                } else {
-                    false
-                }
+            let sub_info = {
+                let s_guard = subs.lock().unwrap_or_else(|e| e.into_inner());
+                s_guard
+                    .get(&terminal_id)
+                    .map(|sub| (Arc::clone(&sub.handle), sub.explicit_read_only))
             };
-            if updated {
-                wake_writer.notify_one();
-                let _ = ctrl_tx.send((request_id, Message::Ok)).await;
-            } else {
+            let Some((handle, explicit_read_only)) = sub_info else {
                 send_err(
                     ctrl_tx,
                     request_id,
@@ -1606,7 +1643,40 @@ async fn handle_request(
                     format!("not subscribed to terminal {}", terminal_id.0),
                 )
                 .await;
+                return;
+            };
+
+            let request_interactive = priority == SubscriptionPriority::High && !explicit_read_only;
+            let (own_tx, own_rx) = oneshot::channel();
+            let _ = handle
+                .send_cmd(TerminalCmd::RegisterSubscriber {
+                    client_id,
+                    request_interactive,
+                    reply: own_tx,
+                })
+                .await;
+            let granted_owner = own_rx.await.unwrap_or(false);
+            let effective_priority = if request_interactive && !granted_owner {
+                SubscriptionPriority::Normal
+            } else {
+                priority
+            };
+
+            {
+                let mut s_guard = subs.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(sub) = s_guard.get_mut(&terminal_id) {
+                    let was_paused = sub.priority == SubscriptionPriority::Paused;
+                    sub.priority = effective_priority;
+                    if max_fps > 0 {
+                        sub.max_fps = max_fps;
+                    }
+                    if was_paused && effective_priority != SubscriptionPriority::Paused {
+                        sub.force_snapshot = true;
+                    }
+                }
             }
+            wake_writer.notify_one();
+            let _ = ctrl_tx.send((request_id, Message::Ok)).await;
         }
 
         Message::InputRaw {
@@ -1615,6 +1685,7 @@ async fn handle_request(
         } => {
             dispatch_input_cmd(request_id, terminal_ref, state, ctrl_tx, |reply| {
                 TerminalCmd::InputRaw {
+                    client_id,
                     expected_inc: terminal_ref.incarnation,
                     bytes,
                     reply,
@@ -1626,6 +1697,7 @@ async fn handle_request(
         Message::InputText { terminal_ref, text } => {
             dispatch_input_cmd(request_id, terminal_ref, state, ctrl_tx, |reply| {
                 TerminalCmd::InputRaw {
+                    client_id,
                     expected_inc: terminal_ref.incarnation,
                     bytes: text.into_bytes(),
                     reply,
@@ -1637,6 +1709,7 @@ async fn handle_request(
         Message::InputPaste { terminal_ref, data } => {
             dispatch_input_cmd(request_id, terminal_ref, state, ctrl_tx, |reply| {
                 TerminalCmd::InputPaste {
+                    client_id,
                     expected_inc: terminal_ref.incarnation,
                     data,
                     reply,
@@ -1653,6 +1726,7 @@ async fn handle_request(
         } => {
             dispatch_input_cmd(request_id, terminal_ref, state, ctrl_tx, |reply| {
                 TerminalCmd::InputKey {
+                    client_id,
                     expected_inc: terminal_ref.incarnation,
                     key,
                     modifiers,
@@ -1683,6 +1757,7 @@ async fn handle_request(
             }
             dispatch_input_cmd(request_id, terminal_ref, state, ctrl_tx, |reply| {
                 TerminalCmd::Resize {
+                    client_id,
                     expected_inc: terminal_ref.incarnation,
                     cols,
                     rows,
@@ -1746,9 +1821,9 @@ async fn dispatch_input_cmd<F>(
             send_err(
                 ctrl_tx,
                 request_id,
-                ErrorCode::Internal,
+                ErrorCode::TerminalNotFound,
                 Some(terminal_ref),
-                "terminal actor dropped command reply".into(),
+                format!("terminal {} closed", terminal_ref.terminal_id.0),
             )
             .await;
         }

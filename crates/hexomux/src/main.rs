@@ -1,14 +1,20 @@
+use std::fs;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use hexomux::attach::{detach_local_clients, parse_detach_key, run_attach, AttachOptions};
-use hexomux::HexomuxClient;
+use hexomux::{parse_hex_bytes, parse_key_spec, HexomuxClient, WaitTextOutcome};
 use hexomux_daemon::{
     default_manifest_path, default_socket_path, run_daemon_foreground, DaemonConfig,
     LABEL_ENV_PREFIX,
 };
-use hexomux_proto::{Incarnation, SignalKind, TerminalId, TerminalInfo, TerminalState, WaitStatus};
+use hexomux_proto::{
+    CursorShape, Incarnation, KeyCode, KeyEventKind, Modifiers, ScreenKind, SignalKind, TerminalId,
+    TerminalInfo, TerminalState, WaitStatus,
+};
 use serde::Serialize;
 
 #[derive(Parser, Debug)]
@@ -120,14 +126,61 @@ enum Commands {
         incarnation: Option<u64>,
     },
 
-    /// Wait for a terminal process to exit
+    /// Send UTF-8 text, special keys/modifiers, or bounded bracketed paste to a detached terminal
+    Send {
+        /// Opaque terminal ID
+        terminal_id: u64,
+        /// Optional UTF-8 text to deliver via INPUT_TEXT
+        text: Option<String>,
+        /// Require exact incarnation (default: current)
+        #[arg(long)]
+        incarnation: Option<u64>,
+        /// Read UTF-8 text from stdin and deliver via INPUT_TEXT
+        #[arg(long)]
+        stdin: bool,
+        /// Send a special key or modified key via INPUT_KEY (repeatable, e.g. Enter, Escape, ctrl-c, alt-x, shift-tab, Up)
+        #[arg(long = "key", value_name = "SPEC")]
+        keys: Vec<String>,
+        /// Send bounded bracketed paste text via INPUT_PASTE
+        #[arg(long)]
+        paste: Option<String>,
+        /// Read bytes from a file (or `-` for stdin) and send via INPUT_PASTE
+        #[arg(long)]
+        paste_file: Option<PathBuf>,
+        /// Send raw hex-encoded bytes via INPUT_RAW
+        #[arg(long)]
+        raw_hex: Option<String>,
+        /// Append an Enter key press after delivering input
+        #[arg(long)]
+        enter: bool,
+    },
+
+    /// Capture the current visible viewport of a terminal strictly as a read-only observer
+    Capture {
+        /// Opaque terminal ID
+        terminal_id: u64,
+        /// Require exact incarnation (default: current)
+        #[arg(long)]
+        incarnation: Option<u64>,
+        /// Preserve ANSI SGR colors and attributes
+        #[arg(long)]
+        ansi: bool,
+        /// Print machine-readable JSON (grid dimensions, cursor, screen, lines, text)
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Wait for a terminal process to exit, or for visible screen text to appear (--text)
     Wait {
         /// Opaque terminal ID
         terminal_id: u64,
         /// Require exact incarnation (default: current)
         #[arg(long)]
         incarnation: Option<u64>,
-        /// Timeout in milliseconds (0 = poll immediately, omit = wait indefinitely)
+        /// Wait as a read-only observer until the visible viewport contains this substring
+        #[arg(long)]
+        text: Option<String>,
+        /// Timeout in milliseconds (0 = poll immediately for exit, omit = wait indefinitely)
         #[arg(long)]
         timeout_ms: Option<u32>,
         /// Print machine-readable JSON
@@ -459,15 +512,261 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
 
+        Commands::Send {
+            terminal_id,
+            text,
+            incarnation,
+            stdin,
+            keys,
+            paste,
+            paste_file,
+            raw_hex,
+            enter,
+        } => {
+            if text.is_none()
+                && !stdin
+                && keys.is_empty()
+                && paste.is_none()
+                && paste_file.is_none()
+                && raw_hex.is_none()
+                && !enter
+            {
+                return Err(
+                    "nothing to send (provide TEXT, --stdin, --key, --paste, --paste-file, --raw-hex, or --enter)"
+                        .into(),
+                );
+            }
+
+            let parsed_keys: Vec<(KeyCode, Modifiers)> = keys
+                .iter()
+                .map(|k| parse_key_spec(k))
+                .collect::<Result<_, _>>()?;
+            let raw_bytes = match raw_hex {
+                Some(ref h) => Some(parse_hex_bytes(h)?),
+                None => None,
+            };
+            let stdin_text = if stdin {
+                let mut s = String::new();
+                io::stdin()
+                    .read_to_string(&mut s)
+                    .map_err(|e| format!("failed to read stdin: {e}"))?;
+                Some(s)
+            } else {
+                None
+            };
+            let file_paste = match paste_file {
+                Some(ref p) if p.as_os_str() == "-" => {
+                    let mut buf = Vec::new();
+                    io::stdin()
+                        .read_to_end(&mut buf)
+                        .map_err(|e| format!("failed to read paste bytes from stdin: {e}"))?;
+                    Some(buf)
+                }
+                Some(ref p) => Some(
+                    fs::read(p)
+                        .map_err(|e| format!("failed to read paste file {}: {e}", p.display()))?,
+                ),
+                None => None,
+            };
+
+            let socket = cli.socket.unwrap_or_else(default_socket_path);
+            let mut client =
+                HexomuxClient::connect(&socket, "hexomux-cli-send").map_err(|e| e.to_string())?;
+            let tref = client
+                .resolve_ref(TerminalId(terminal_id), incarnation.map(Incarnation))
+                .map_err(|e| e.to_string())?;
+
+            if let Some(t) = text {
+                client.send_input_text(tref, t).map_err(|e| e.to_string())?;
+            }
+            if let Some(t) = stdin_text {
+                client.send_input_text(tref, t).map_err(|e| e.to_string())?;
+            }
+            if let Some(p) = paste {
+                client
+                    .send_input_paste(tref, p.into_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(data) = file_paste {
+                client
+                    .send_input_paste(tref, data)
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(bytes) = raw_bytes {
+                client
+                    .send_input_raw(tref, bytes)
+                    .map_err(|e| e.to_string())?;
+            }
+            for (key, mods) in parsed_keys {
+                client
+                    .send_input_key(tref, key, mods, KeyEventKind::Press)
+                    .map_err(|e| e.to_string())?;
+            }
+            if enter {
+                client
+                    .send_input_key(tref, KeyCode::Enter, Modifiers::NONE, KeyEventKind::Press)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
+        Commands::Capture {
+            terminal_id,
+            incarnation,
+            ansi,
+            json,
+        } => {
+            let socket = cli.socket.unwrap_or_else(default_socket_path);
+            let mut client = HexomuxClient::connect(&socket, "hexomux-cli-capture")
+                .map_err(|e| e.to_string())?;
+            let cap = client
+                .capture_terminal(TerminalId(terminal_id), incarnation.map(Incarnation))
+                .map_err(|e| e.to_string())?;
+
+            if json {
+                #[derive(Serialize)]
+                struct JsonCursor {
+                    col: u16,
+                    row: u16,
+                    visible: bool,
+                    shape: &'static str,
+                    blinking: bool,
+                }
+                #[derive(Serialize)]
+                struct JsonCapture {
+                    terminal_id: u64,
+                    incarnation: u64,
+                    frame_seq: u64,
+                    cols: u16,
+                    rows: u16,
+                    screen: &'static str,
+                    cursor: JsonCursor,
+                    modes: u32,
+                    title: String,
+                    scrollback_lines: u32,
+                    lines: Vec<String>,
+                    text: String,
+                }
+                let shape = match cap.cursor.shape {
+                    CursorShape::Block => "block",
+                    CursorShape::Underline => "underline",
+                    CursorShape::Bar => "bar",
+                    CursorShape::HollowBlock => "hollow_block",
+                };
+                let screen = match cap.screen {
+                    ScreenKind::Normal => "normal",
+                    ScreenKind::Alternate => "alternate",
+                };
+                let payload = JsonCapture {
+                    terminal_id: cap.terminal_ref.terminal_id.0,
+                    incarnation: cap.terminal_ref.incarnation.0,
+                    frame_seq: cap.frame_seq,
+                    cols: cap.cols,
+                    rows: cap.rows,
+                    screen,
+                    cursor: JsonCursor {
+                        col: cap.cursor.col,
+                        row: cap.cursor.row,
+                        visible: cap.cursor.visible,
+                        shape,
+                        blinking: cap.cursor.blinking,
+                    },
+                    modes: cap.modes.0,
+                    title: cap.title.clone(),
+                    scrollback_lines: cap.scrollback_lines,
+                    lines: cap.plain_lines(),
+                    text: cap.plain_text(),
+                };
+                let out = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+                println!("{out}");
+            } else if ansi {
+                println!("{}", cap.ansi_text());
+            } else {
+                println!("{}", cap.plain_text());
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+
         Commands::Wait {
             terminal_id,
             incarnation,
+            text,
             timeout_ms,
             json,
         } => {
             let socket = cli.socket.unwrap_or_else(default_socket_path);
             let mut client =
                 HexomuxClient::connect(&socket, "hexomux-cli").map_err(|e| e.to_string())?;
+
+            if let Some(needle) = text {
+                let timeout = timeout_ms.map(|ms| Duration::from_millis(u64::from(ms)));
+                let outcome = client
+                    .wait_for_text(
+                        TerminalId(terminal_id),
+                        incarnation.map(Incarnation),
+                        &needle,
+                        timeout,
+                    )
+                    .map_err(|e| e.to_string())?;
+
+                #[derive(Serialize)]
+                struct JsonWaitText {
+                    terminal_id: u64,
+                    incarnation: u64,
+                    status: &'static str,
+                    matched: bool,
+                    exit_code: Option<i32>,
+                    signal: Option<u32>,
+                }
+
+                let (tref, label, matched, exit_code, signal, cli_code) = match outcome {
+                    WaitTextOutcome::Matched(cap) => (
+                        cap.terminal_ref,
+                        "matched",
+                        true,
+                        None,
+                        None,
+                        ExitCode::SUCCESS,
+                    ),
+                    WaitTextOutcome::Exited {
+                        terminal_ref,
+                        exit_code,
+                        signal,
+                    } => (
+                        terminal_ref,
+                        "exited",
+                        false,
+                        exit_code,
+                        signal,
+                        ExitCode::FAILURE,
+                    ),
+                    WaitTextOutcome::TimedOut { terminal_ref } => (
+                        terminal_ref,
+                        "timed_out",
+                        false,
+                        None,
+                        None,
+                        ExitCode::from(124),
+                    ),
+                };
+
+                if json {
+                    let out = serde_json::to_string_pretty(&JsonWaitText {
+                        terminal_id: tref.terminal_id.0,
+                        incarnation: tref.incarnation.0,
+                        status: label,
+                        matched,
+                        exit_code,
+                        signal,
+                    })
+                    .map_err(|e| e.to_string())?;
+                    println!("{out}");
+                } else {
+                    println!("{label}");
+                }
+                return Ok(cli_code);
+            }
+
             let tref = client
                 .resolve_ref(TerminalId(terminal_id), incarnation.map(Incarnation))
                 .map_err(|e| e.to_string())?;

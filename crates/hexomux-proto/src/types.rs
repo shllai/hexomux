@@ -392,7 +392,9 @@ impl SubscribeFlags {
     pub const REQUEST_INITIAL_SNAPSHOT: u16 = 0x0001;
     /// Deliver capability-gated `TERMINAL_EVENT` messages for this terminal.
     pub const INCLUDE_EVENTS: u16 = 0x0002;
-    const KNOWN_MASK: u16 = Self::REQUEST_INITIAL_SNAPSHOT | Self::INCLUDE_EVENTS;
+    /// Subscribe strictly as a read-only observer (never acquires interactive ownership or resizes).
+    pub const READ_ONLY: u16 = 0x0004;
+    const KNOWN_MASK: u16 = Self::REQUEST_INITIAL_SNAPSHOT | Self::INCLUDE_EVENTS | Self::READ_ONLY;
 
     pub const fn requests_snapshot(self) -> bool {
         (self.0 & Self::REQUEST_INITIAL_SNAPSHOT) != 0
@@ -400,6 +402,10 @@ impl SubscribeFlags {
 
     pub const fn includes_events(self) -> bool {
         (self.0 & Self::INCLUDE_EVENTS) != 0
+    }
+
+    pub const fn is_read_only(self) -> bool {
+        (self.0 & Self::READ_ONLY) != 0
     }
 
     pub fn validate(self) -> Result<(), ProtocolError> {

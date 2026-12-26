@@ -21,19 +21,19 @@ if [[ "$(uname -s)" == "Linux" && -z "${GHOSTTY_VT_LIB_DIR:-}" ]]; then
   fi
 fi
 
-echo "==> [1/5] cargo fmt --check"
+echo "==> [1/6] cargo fmt --check"
 cargo fmt --all -- --check
 
-echo "==> [2/5] cargo clippy --workspace --all-targets -- -D warnings"
+echo "==> [2/6] cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings
 
-echo "==> [3/5] cargo build --workspace --bins"
+echo "==> [3/6] cargo build --workspace --bins"
 cargo build --workspace --bins
 
-echo "==> [4/5] cargo test --workspace"
+echo "==> [4/6] cargo test --workspace"
 cargo test --workspace
 
-echo "==> [5/5] Standalone independent headless oracle + 256-terminal mock smoke"
+echo "==> [5/6] Standalone independent headless oracle + 256-terminal mock smoke"
 ./target/debug/hexomux-oracle
 
 SOCK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hexomux-verify.XXXXXX")"
@@ -46,5 +46,8 @@ for _ in $(seq 1 50); do
   sleep 0.05
 done
 ./target/debug/hexomux-smoke-client --socket "$SOCK" --frames 300 --timeout-secs 10
+
+echo "==> [6/6] Standalone runnable CLI demo"
+./scripts/demo-cli.sh
 
 echo "ALL HEXOMUX HEADLESS CHECKS PASSED."

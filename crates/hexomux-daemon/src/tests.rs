@@ -177,6 +177,145 @@ fn vt_engine_key_encoding_and_bracketed_paste_sanitization() {
         .unwrap();
     assert_eq!(up, b"\x1b[A");
 
+    // Modified arrows
+    let ctrl_up = vt
+        .encode_key(KeyCode::Up, Modifiers(Modifiers::CTRL), KeyEventKind::Press)
+        .unwrap();
+    assert_eq!(ctrl_up, b"\x1b[1;5A");
+    let shift_right = vt
+        .encode_key(
+            KeyCode::Right,
+            Modifiers(Modifiers::SHIFT),
+            KeyEventKind::Press,
+        )
+        .unwrap();
+    assert_eq!(shift_right, b"\x1b[1;2C");
+    let alt_left = vt
+        .encode_key(
+            KeyCode::Left,
+            Modifiers(Modifiers::ALT),
+            KeyEventKind::Press,
+        )
+        .unwrap();
+    assert_eq!(alt_left, b"\x1b[1;3D");
+
+    // Ctrl+C, Ctrl+D, Alt+x, Meta+x, Ctrl+Alt+a
+    assert_eq!(
+        vt.encode_key(
+            KeyCode::Char('c'),
+            Modifiers(Modifiers::CTRL),
+            KeyEventKind::Press
+        )
+        .unwrap(),
+        b"\x03"
+    );
+    assert_eq!(
+        vt.encode_key(
+            KeyCode::Char('d'),
+            Modifiers(Modifiers::CTRL),
+            KeyEventKind::Press
+        )
+        .unwrap(),
+        b"\x04"
+    );
+    assert_eq!(
+        vt.encode_key(
+            KeyCode::Char('x'),
+            Modifiers(Modifiers::ALT),
+            KeyEventKind::Press
+        )
+        .unwrap(),
+        b"\x1bx"
+    );
+    assert_eq!(
+        vt.encode_key(
+            KeyCode::Char('x'),
+            Modifiers(Modifiers::META),
+            KeyEventKind::Press
+        )
+        .unwrap(),
+        b"\x1bx"
+    );
+    assert_eq!(
+        vt.encode_key(
+            KeyCode::Char('a'),
+            Modifiers(Modifiers::CTRL | Modifiers::ALT),
+            KeyEventKind::Press
+        )
+        .unwrap(),
+        b"\x1b\x01"
+    );
+
+    // Shift+Tab -> backtab ESC [ Z
+    assert_eq!(
+        vt.encode_key(
+            KeyCode::Tab,
+            Modifiers(Modifiers::SHIFT),
+            KeyEventKind::Press
+        )
+        .unwrap(),
+        b"\x1b[Z"
+    );
+
+    // Special keys & function keys
+    assert_eq!(
+        vt.encode_key(KeyCode::Enter, Modifiers::NONE, KeyEventKind::Press)
+            .unwrap(),
+        b"\r"
+    );
+    assert_eq!(
+        vt.encode_key(KeyCode::Escape, Modifiers::NONE, KeyEventKind::Press)
+            .unwrap(),
+        b"\x1b"
+    );
+    assert_eq!(
+        vt.encode_key(KeyCode::Backspace, Modifiers::NONE, KeyEventKind::Press)
+            .unwrap(),
+        b"\x7f"
+    );
+    assert_eq!(
+        vt.encode_key(KeyCode::Delete, Modifiers::NONE, KeyEventKind::Press)
+            .unwrap(),
+        b"\x1b[3~"
+    );
+    assert_eq!(
+        vt.encode_key(KeyCode::F(1), Modifiers::NONE, KeyEventKind::Press)
+            .unwrap(),
+        b"\x1bOP"
+    );
+    assert_eq!(
+        vt.encode_key(KeyCode::F(12), Modifiers::NONE, KeyEventKind::Press)
+            .unwrap(),
+        b"\x1b[24~"
+    );
+
+    // Shifted ASCII & multi-byte UTF-8 chars
+    assert_eq!(
+        vt.encode_key(KeyCode::Char('A'), Modifiers::NONE, KeyEventKind::Press)
+            .unwrap(),
+        b"A"
+    );
+    assert_eq!(
+        vt.encode_key(KeyCode::Char('!'), Modifiers::NONE, KeyEventKind::Press)
+            .unwrap(),
+        b"!"
+    );
+    assert_eq!(
+        vt.encode_key(KeyCode::Char('漢'), Modifiers::NONE, KeyEventKind::Press)
+            .unwrap(),
+        "漢".as_bytes()
+    );
+
+    // Release events are suppressed when Kitty keyboard protocol is inactive
+    assert!(vt
+        .encode_key(KeyCode::Char('a'), Modifiers::NONE, KeyEventKind::Release)
+        .unwrap()
+        .is_empty());
+    assert!(vt
+        .encode_key(KeyCode::Up, Modifiers::NONE, KeyEventKind::Release)
+        .unwrap()
+        .is_empty());
+
     // Application cursor keys (DECCKM) -> ESC O A
     vt.feed(b"\x1b[?1h").unwrap();
     let app_up = vt
@@ -184,8 +323,11 @@ fn vt_engine_key_encoding_and_bracketed_paste_sanitization() {
         .unwrap();
     assert_eq!(app_up, b"\x1bOA");
 
-    // Bracketed paste sanitizes embedded end sequence
+    // Bracketed paste off -> raw bytes unchanged
+    assert_eq!(vt.format_paste(b"plain\npaste"), b"plain\npaste");
+
+    // Bracketed paste on -> wraps & sanitizes embedded start/end sequences
     vt.feed(b"\x1b[?2004h").unwrap();
-    let pasted = vt.format_paste(b"hello\x1b[201~evil");
-    assert_eq!(pasted, b"\x1b[200~helloevil\x1b[201~");
+    let pasted = vt.format_paste(b"hello\x1b[201~evil\x1b[200~nested");
+    assert_eq!(pasted, b"\x1b[200~helloevilnested\x1b[201~");
 }

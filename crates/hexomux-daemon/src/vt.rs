@@ -272,14 +272,17 @@ impl VtEngine {
         if !bracketed {
             return data.to_vec();
         }
-        // Strip embedded `\x1b[201~` terminator sequences to prevent bracketed-paste breakout.
+        // Strip embedded `\x1b[200~` and `\x1b[201~` sequences to prevent bracketed-paste breakout.
         let mut out = Vec::with_capacity(data.len() + 12);
         out.extend_from_slice(b"\x1b[200~");
+        let start_seq = b"\x1b[200~";
         let end_seq = b"\x1b[201~";
         let mut i = 0;
         while i < data.len() {
             if data[i..].starts_with(end_seq) {
                 i += end_seq.len();
+            } else if data[i..].starts_with(start_seq) {
+                i += start_seq.len();
             } else {
                 out.push(data[i]);
                 i += 1;
@@ -296,8 +299,7 @@ impl VtEngine {
         modifiers: Modifiers,
         event_kind: KeyEventKind,
     ) -> Result<Vec<u8>, String> {
-        // Legacy fallback for Null or printable chars without Kitty keyboard active when
-        // ghostty's physical Key enum doesn't directly represent arbitrary Unicode chars.
+        // Legacy fallback for Null.
         if let KeyCode::Null = key {
             return if event_kind == KeyEventKind::Release {
                 Ok(Vec::new())
@@ -314,23 +316,48 @@ impl VtEngine {
             KeyEventKind::Release => Action::Release,
         });
 
-        let mods = map_modifiers(modifiers);
-        ev.set_mods(mods);
+        let mut mods = map_modifiers(modifiers);
+        let has_ctrl_or_alt = mods.intersects(Mods::CTRL | Mods::ALT | Mods::SUPER);
 
         let mut utf8_buf = [0u8; 4];
         match key {
             KeyCode::Char(ch) => {
-                if let Some(gkey) = char_to_ghostty_key(ch) {
+                // Never pass C0/DEL control bytes into ghostty's set_utf8.
+                if (ch as u32) < 0x20 || ch == '\x7f' {
+                    if event_kind == KeyEventKind::Release {
+                        return Ok(Vec::new());
+                    }
+                    let mut bytes = Vec::new();
+                    if mods.contains(Mods::ALT) {
+                        bytes.push(0x1b);
+                    }
+                    bytes.push(ch as u8);
+                    return Ok(bytes);
+                }
+
+                if let Some((gkey, unshifted, implied_shift)) = char_to_ghostty_key(ch) {
+                    if implied_shift {
+                        mods |= Mods::SHIFT;
+                    }
+                    ev.set_mods(mods);
                     ev.set_key(gkey);
-                    ev.set_unshifted_codepoint(ch.to_ascii_lowercase());
-                    let text = ch.encode_utf8(&mut utf8_buf);
-                    ev.set_utf8(Some(text));
+                    ev.set_unshifted_codepoint(unshifted);
+                    if has_ctrl_or_alt {
+                        // Let ghostty derive Ctrl/Alt control sequences from key + mods + unshifted_codepoint.
+                        ev.set_utf8::<&str>(None);
+                    } else {
+                        if mods.contains(Mods::SHIFT) {
+                            ev.set_consumed_mods(Mods::SHIFT);
+                        }
+                        let text = ch.encode_utf8(&mut utf8_buf);
+                        ev.set_utf8(Some(text));
+                    }
                 } else {
                     if event_kind == KeyEventKind::Release {
                         return Ok(Vec::new());
                     }
                     let mut bytes = Vec::new();
-                    if (modifiers.0 & Modifiers::ALT) != 0 {
+                    if mods.contains(Mods::ALT) {
                         bytes.push(0x1b);
                     }
                     bytes.extend_from_slice(ch.encode_utf8(&mut utf8_buf).as_bytes());
@@ -338,6 +365,7 @@ impl VtEngine {
                 }
             }
             other => {
+                ev.set_mods(mods);
                 if let Some(gkey) = map_special_key(other) {
                     ev.set_key(gkey);
                 } else {
@@ -730,7 +758,7 @@ fn map_modifiers(m: Modifiers) -> Mods {
     if (m.0 & Modifiers::CTRL) != 0 {
         out |= Mods::CTRL;
     }
-    if (m.0 & Modifiers::ALT) != 0 {
+    if (m.0 & (Modifiers::ALT | Modifiers::META)) != 0 {
         out |= Mods::ALT;
     }
     if (m.0 & Modifiers::SUPER) != 0 {
@@ -790,56 +818,104 @@ fn map_special_key(key: KeyCode) -> Option<Key> {
     }
 }
 
-fn char_to_ghostty_key(ch: char) -> Option<Key> {
-    match ch.to_ascii_lowercase() {
-        'a' => Some(Key::A),
-        'b' => Some(Key::B),
-        'c' => Some(Key::C),
-        'd' => Some(Key::D),
-        'e' => Some(Key::E),
-        'f' => Some(Key::F),
-        'g' => Some(Key::G),
-        'h' => Some(Key::H),
-        'i' => Some(Key::I),
-        'j' => Some(Key::J),
-        'k' => Some(Key::K),
-        'l' => Some(Key::L),
-        'm' => Some(Key::M),
-        'n' => Some(Key::N),
-        'o' => Some(Key::O),
-        'p' => Some(Key::P),
-        'q' => Some(Key::Q),
-        'r' => Some(Key::R),
-        's' => Some(Key::S),
-        't' => Some(Key::T),
-        'u' => Some(Key::U),
-        'v' => Some(Key::V),
-        'w' => Some(Key::W),
-        'x' => Some(Key::X),
-        'y' => Some(Key::Y),
-        'z' => Some(Key::Z),
-        '0' | ')' => Some(Key::Digit0),
-        '1' | '!' => Some(Key::Digit1),
-        '2' | '@' => Some(Key::Digit2),
-        '3' | '#' => Some(Key::Digit3),
-        '4' | '$' => Some(Key::Digit4),
-        '5' | '%' => Some(Key::Digit5),
-        '6' | '^' => Some(Key::Digit6),
-        '7' | '&' => Some(Key::Digit7),
-        '8' | '*' => Some(Key::Digit8),
-        '9' | '(' => Some(Key::Digit9),
-        ' ' => Some(Key::Space),
-        '-' | '_' => Some(Key::Minus),
-        '=' | '+' => Some(Key::Equal),
-        '[' | '{' => Some(Key::BracketLeft),
-        ']' | '}' => Some(Key::BracketRight),
-        '\\' | '|' => Some(Key::Backslash),
-        ';' | ':' => Some(Key::Semicolon),
-        '\'' | '"' => Some(Key::Quote),
-        '`' | '~' => Some(Key::Backquote),
-        ',' | '<' => Some(Key::Comma),
-        '.' | '>' => Some(Key::Period),
-        '/' | '?' => Some(Key::Slash),
-        _ => None,
-    }
+fn char_to_ghostty_key(ch: char) -> Option<(Key, char, bool)> {
+    let (key, unshifted, shifted) = match ch {
+        'a' => (Key::A, 'a', false),
+        'A' => (Key::A, 'a', true),
+        'b' => (Key::B, 'b', false),
+        'B' => (Key::B, 'b', true),
+        'c' => (Key::C, 'c', false),
+        'C' => (Key::C, 'c', true),
+        'd' => (Key::D, 'd', false),
+        'D' => (Key::D, 'd', true),
+        'e' => (Key::E, 'e', false),
+        'E' => (Key::E, 'e', true),
+        'f' => (Key::F, 'f', false),
+        'F' => (Key::F, 'f', true),
+        'g' => (Key::G, 'g', false),
+        'G' => (Key::G, 'g', true),
+        'h' => (Key::H, 'h', false),
+        'H' => (Key::H, 'h', true),
+        'i' => (Key::I, 'i', false),
+        'I' => (Key::I, 'i', true),
+        'j' => (Key::J, 'j', false),
+        'J' => (Key::J, 'j', true),
+        'k' => (Key::K, 'k', false),
+        'K' => (Key::K, 'k', true),
+        'l' => (Key::L, 'l', false),
+        'L' => (Key::L, 'l', true),
+        'm' => (Key::M, 'm', false),
+        'M' => (Key::M, 'm', true),
+        'n' => (Key::N, 'n', false),
+        'N' => (Key::N, 'n', true),
+        'o' => (Key::O, 'o', false),
+        'O' => (Key::O, 'o', true),
+        'p' => (Key::P, 'p', false),
+        'P' => (Key::P, 'p', true),
+        'q' => (Key::Q, 'q', false),
+        'Q' => (Key::Q, 'q', true),
+        'r' => (Key::R, 'r', false),
+        'R' => (Key::R, 'r', true),
+        's' => (Key::S, 's', false),
+        'S' => (Key::S, 's', true),
+        't' => (Key::T, 't', false),
+        'T' => (Key::T, 't', true),
+        'u' => (Key::U, 'u', false),
+        'U' => (Key::U, 'u', true),
+        'v' => (Key::V, 'v', false),
+        'V' => (Key::V, 'v', true),
+        'w' => (Key::W, 'w', false),
+        'W' => (Key::W, 'w', true),
+        'x' => (Key::X, 'x', false),
+        'X' => (Key::X, 'x', true),
+        'y' => (Key::Y, 'y', false),
+        'Y' => (Key::Y, 'y', true),
+        'z' => (Key::Z, 'z', false),
+        'Z' => (Key::Z, 'z', true),
+        '0' => (Key::Digit0, '0', false),
+        ')' => (Key::Digit0, '0', true),
+        '1' => (Key::Digit1, '1', false),
+        '!' => (Key::Digit1, '1', true),
+        '2' => (Key::Digit2, '2', false),
+        '@' => (Key::Digit2, '2', true),
+        '3' => (Key::Digit3, '3', false),
+        '#' => (Key::Digit3, '3', true),
+        '4' => (Key::Digit4, '4', false),
+        '$' => (Key::Digit4, '4', true),
+        '5' => (Key::Digit5, '5', false),
+        '%' => (Key::Digit5, '5', true),
+        '6' => (Key::Digit6, '6', false),
+        '^' => (Key::Digit6, '6', true),
+        '7' => (Key::Digit7, '7', false),
+        '&' => (Key::Digit7, '7', true),
+        '8' => (Key::Digit8, '8', false),
+        '*' => (Key::Digit8, '8', true),
+        '9' => (Key::Digit9, '9', false),
+        '(' => (Key::Digit9, '9', true),
+        ' ' => (Key::Space, ' ', false),
+        '-' => (Key::Minus, '-', false),
+        '_' => (Key::Minus, '-', true),
+        '=' => (Key::Equal, '=', false),
+        '+' => (Key::Equal, '=', true),
+        '[' => (Key::BracketLeft, '[', false),
+        '{' => (Key::BracketLeft, '[', true),
+        ']' => (Key::BracketRight, ']', false),
+        '}' => (Key::BracketRight, ']', true),
+        '\\' => (Key::Backslash, '\\', false),
+        '|' => (Key::Backslash, '\\', true),
+        ';' => (Key::Semicolon, ';', false),
+        ':' => (Key::Semicolon, ';', true),
+        '\'' => (Key::Quote, '\'', false),
+        '"' => (Key::Quote, '\'', true),
+        '`' => (Key::Backquote, '`', false),
+        '~' => (Key::Backquote, '`', true),
+        ',' => (Key::Comma, ',', false),
+        '<' => (Key::Comma, ',', true),
+        '.' => (Key::Period, '.', false),
+        '>' => (Key::Period, '.', true),
+        '/' => (Key::Slash, '/', false),
+        '?' => (Key::Slash, '/', true),
+        _ => return None,
+    };
+    Some((key, unshifted, shifted))
 }

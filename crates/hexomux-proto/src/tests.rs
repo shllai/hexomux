@@ -95,6 +95,11 @@ fn round_trip_all_message_variants() {
             terminal_ref: None,
             message: "version 2 not supported".into(),
         },
+        Message::Error {
+            code: ErrorCode::ReadOnly,
+            terminal_ref: Some(tref),
+            message: "read-only observer cannot send input or resize".into(),
+        },
         Message::TerminalCreate {
             cols: 120,
             rows: 40,
@@ -168,7 +173,9 @@ fn round_trip_all_message_variants() {
             priority: SubscriptionPriority::High,
             max_fps: 60,
             flags: SubscribeFlags(
-                SubscribeFlags::REQUEST_INITIAL_SNAPSHOT | SubscribeFlags::INCLUDE_EVENTS,
+                SubscribeFlags::REQUEST_INITIAL_SNAPSHOT
+                    | SubscribeFlags::INCLUDE_EVENTS
+                    | SubscribeFlags::READ_ONLY,
             ),
         },
         Message::SubscribeResponse {

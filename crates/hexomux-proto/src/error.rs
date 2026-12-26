@@ -25,6 +25,8 @@ pub enum ErrorCode {
     LimitExceeded = 9,
     /// Terminal is no longer running (e.g., input/resize sent to an exited terminal).
     TerminalExited = 10,
+    /// Client is a read-only observer or is not the active interactive owner of the terminal.
+    ReadOnly = 11,
 }
 
 impl ErrorCode {
@@ -44,6 +46,7 @@ impl ErrorCode {
             8 => Some(Self::InvalidArgument),
             9 => Some(Self::LimitExceeded),
             10 => Some(Self::TerminalExited),
+            11 => Some(Self::ReadOnly),
             _ => None,
         }
     }

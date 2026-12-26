@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use hexomux_proto::{
     ErrorCode, Incarnation, KeyCode, KeyEventKind, Modifiers, SignalKind, TerminalId, TerminalInfo,
-    TerminalRef, TerminalState,
+    TerminalRef, TerminalState, MAX_PASTE_LEN,
 };
 use pty_process::{OwnedReadPty, OwnedWritePty, Size};
 use rustix::process::{kill_process, kill_process_group, Pid, Signal};
@@ -156,17 +156,29 @@ pub struct SpawnSpec {
 
 /// Commands dispatched to a specific terminal actor running on its shard's `LocalSet`.
 pub enum TerminalCmd {
+    /// Register or update a subscribed client's ownership role on this terminal.
+    /// Replies `true` iff `client_id` holds interactive ownership after this call.
+    RegisterSubscriber {
+        client_id: u64,
+        request_interactive: bool,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Remove a subscribed client from this terminal, releasing interactive ownership if held.
+    UnregisterSubscriber { client_id: u64 },
     InputRaw {
+        client_id: u64,
         expected_inc: Incarnation,
         bytes: Vec<u8>,
         reply: oneshot::Sender<Result<(), (ErrorCode, String)>>,
     },
     InputPaste {
+        client_id: u64,
         expected_inc: Incarnation,
         data: Vec<u8>,
         reply: oneshot::Sender<Result<(), (ErrorCode, String)>>,
     },
     InputKey {
+        client_id: u64,
         expected_inc: Incarnation,
         key: KeyCode,
         modifiers: Modifiers,
@@ -174,6 +186,7 @@ pub enum TerminalCmd {
         reply: oneshot::Sender<Result<(), (ErrorCode, String)>>,
     },
     Resize {
+        client_id: u64,
         expected_inc: Incarnation,
         cols: u16,
         rows: u16,
@@ -651,6 +664,8 @@ async fn terminal_actor(
     let mut publish_gen = 1u64;
     let mut pty_eof = read_pty.is_none();
     let mut sync_deadline: Option<tokio::time::Instant> = None;
+    let mut interactive_owner: Option<u64> = None;
+    let mut observers: HashSet<u64> = HashSet::new();
 
     loop {
         let can_read = read_pty.is_some() && !pty_eof;
@@ -660,7 +675,7 @@ async fn terminal_actor(
         tokio::select! {
             biased;
 
-            // 1. Prioritize control commands (input, resize, signal, respawn, close)
+            // 1. Prioritize control commands (ownership, input, resize, signal, respawn, close)
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
                     if let Some(c) = child.take() {
@@ -670,23 +685,77 @@ async fn terminal_actor(
                 };
 
                 match cmd {
-                    TerminalCmd::InputRaw { expected_inc, bytes, reply } => {
-                        if let Err(e) = check_running(incarnation, expected_inc, state) {
+                    TerminalCmd::RegisterSubscriber { client_id, request_interactive, reply } => {
+                        let granted_owner = if request_interactive {
+                            if interactive_owner.is_none() || interactive_owner == Some(client_id) {
+                                interactive_owner = Some(client_id);
+                                observers.remove(&client_id);
+                                true
+                            } else {
+                                observers.insert(client_id);
+                                false
+                            }
+                        } else {
+                            if interactive_owner == Some(client_id) {
+                                interactive_owner = None;
+                            }
+                            observers.insert(client_id);
+                            false
+                        };
+                        let _ = reply.send(granted_owner);
+                    }
+                    TerminalCmd::UnregisterSubscriber { client_id } => {
+                        if interactive_owner == Some(client_id) {
+                            interactive_owner = None;
+                        }
+                        observers.remove(&client_id);
+                    }
+                    TerminalCmd::InputRaw { client_id, expected_inc, bytes, reply } => {
+                        if let Err(e) = check_input_dispatch(
+                            handle.terminal_id,
+                            incarnation,
+                            expected_inc,
+                            state,
+                            client_id,
+                            interactive_owner,
+                            &observers,
+                        ) {
                             let _ = reply.send(Err(e));
                         } else {
                             let _ = reply.send(write_queue.push(bytes));
                         }
                     }
-                    TerminalCmd::InputPaste { expected_inc, data, reply } => {
-                        if let Err(e) = check_running(incarnation, expected_inc, state) {
+                    TerminalCmd::InputPaste { client_id, expected_inc, data, reply } => {
+                        if let Err(e) = check_input_dispatch(
+                            handle.terminal_id,
+                            incarnation,
+                            expected_inc,
+                            state,
+                            client_id,
+                            interactive_owner,
+                            &observers,
+                        ) {
                             let _ = reply.send(Err(e));
+                        } else if data.len() > MAX_PASTE_LEN {
+                            let _ = reply.send(Err((
+                                ErrorCode::LimitExceeded,
+                                format!("paste payload {} bytes exceeds limit {MAX_PASTE_LEN}", data.len()),
+                            )));
                         } else {
                             let formatted = vt.format_paste(&data);
                             let _ = reply.send(write_queue.push(formatted));
                         }
                     }
-                    TerminalCmd::InputKey { expected_inc, key, modifiers, event_kind, reply } => {
-                        if let Err(e) = check_running(incarnation, expected_inc, state) {
+                    TerminalCmd::InputKey { client_id, expected_inc, key, modifiers, event_kind, reply } => {
+                        if let Err(e) = check_input_dispatch(
+                            handle.terminal_id,
+                            incarnation,
+                            expected_inc,
+                            state,
+                            client_id,
+                            interactive_owner,
+                            &observers,
+                        ) {
                             let _ = reply.send(Err(e));
                         } else {
                             match vt.encode_key(key, modifiers, event_kind) {
@@ -699,9 +768,16 @@ async fn terminal_actor(
                             }
                         }
                     }
-                    TerminalCmd::Resize { expected_inc, cols, rows, cell_width_px, cell_height_px, reply } => {
-                        if expected_inc != incarnation {
-                            let _ = reply.send(Err(incarnation_mismatch(handle.terminal_id, incarnation, expected_inc)));
+                    TerminalCmd::Resize { client_id, expected_inc, cols, rows, cell_width_px, cell_height_px, reply } => {
+                        if let Err(e) = check_resize_dispatch(
+                            handle.terminal_id,
+                            incarnation,
+                            expected_inc,
+                            state,
+                            client_id,
+                            interactive_owner,
+                        ) {
+                            let _ = reply.send(Err(e));
                             continue;
                         }
                         if let Some(ref wp) = write_pty {
@@ -979,6 +1055,69 @@ async fn drain_remaining_pty(
 fn is_pty_eof_error(err: &io::Error) -> bool {
     // On Linux, closing the slave side of a PTY yields EIO (errno 5) on the master fd.
     err.raw_os_error() == Some(5) || err.kind() == io::ErrorKind::BrokenPipe
+}
+
+fn check_input_dispatch(
+    tid: TerminalId,
+    current_inc: Incarnation,
+    expected_inc: Incarnation,
+    state: TerminalState,
+    client_id: u64,
+    interactive_owner: Option<u64>,
+    observers: &HashSet<u64>,
+) -> Result<(), (ErrorCode, String)> {
+    if expected_inc != current_inc {
+        return Err(incarnation_mismatch(tid, current_inc, expected_inc));
+    }
+    let allowed = match interactive_owner {
+        Some(owner) => owner == client_id,
+        None => !observers.contains(&client_id),
+    };
+    if !allowed {
+        return Err((
+            ErrorCode::ReadOnly,
+            format!(
+                "terminal {} input rejected: client is a read-only observer or another interactive owner is active",
+                tid.0
+            ),
+        ));
+    }
+    if !matches!(state, TerminalState::Running) {
+        return Err((
+            ErrorCode::TerminalExited,
+            format!("terminal {} process has exited", tid.0),
+        ));
+    }
+    Ok(())
+}
+
+fn check_resize_dispatch(
+    tid: TerminalId,
+    current_inc: Incarnation,
+    expected_inc: Incarnation,
+    state: TerminalState,
+    client_id: u64,
+    interactive_owner: Option<u64>,
+) -> Result<(), (ErrorCode, String)> {
+    if expected_inc != current_inc {
+        return Err(incarnation_mismatch(tid, current_inc, expected_inc));
+    }
+    if interactive_owner != Some(client_id) {
+        return Err((
+            ErrorCode::ReadOnly,
+            format!(
+                "terminal {} resize rejected: only the active interactive owner may resize",
+                tid.0
+            ),
+        ));
+    }
+    if !matches!(state, TerminalState::Running) {
+        return Err((
+            ErrorCode::TerminalExited,
+            format!("terminal {} process has exited", tid.0),
+        ));
+    }
+    Ok(())
 }
 
 fn check_running(

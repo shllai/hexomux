@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hexomux_proto::{
-    CellAttrs, CellContent, CellStyle, CellWidth, Color, CursorShape, CursorState, FramedConn,
-    GridRow, Incarnation, Message, ProtocolError, SubscribeFlags, SubscriptionPriority, TerminalId,
+    CellContent, CellStyle, CellWidth, CursorShape, CursorState, ErrorCode, FramedConn, GridRow,
+    Incarnation, Message, ProtocolError, SubscribeFlags, SubscriptionPriority, TerminalId,
     TerminalRef, TerminalState,
 };
 use rustix::process::{kill_process, Pid, Signal};
 use rustix::termios::{self, OptionalActions, Termios};
 
-use crate::{ClientError, HexomuxClient};
+use crate::{write_sgr_codes, ClientError, HexomuxClient};
 
 /// Options controlling `hexomux attach`.
 #[derive(Debug, Clone)]
@@ -105,7 +105,7 @@ impl RawModeGuard {
         termios::tcsetattr(&stdin, OptionalActions::Now, &raw).map_err(io::Error::from)?;
 
         let mut stdout = io::stdout();
-        let _ = stdout.write_all(b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H");
+        let _ = stdout.write_all(b"\x1b[?1049h\x1b[?2004h\x1b[?25l\x1b[2J\x1b[H");
         let _ = stdout.flush();
         Ok(Self { orig })
     }
@@ -114,7 +114,7 @@ impl RawModeGuard {
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
-        let _ = stdout.write_all(b"\x1b[0m\x1b[?25h\x1b[?1049l");
+        let _ = stdout.write_all(b"\x1b[0m\x1b[?2004l\x1b[?25h\x1b[?1049l");
         let _ = stdout.flush();
         let stdin = io::stdin();
         let _ = termios::tcsetattr(&stdin, OptionalActions::Now, &self.orig);
@@ -163,13 +163,30 @@ pub fn detach_local_clients(socket_path: &Path, terminal_id: TerminalId) -> io::
 /// detaching cleanly on detach key, `SIGUSR1` (`hexomux detach`), `SIGTERM`, or `SIGHUP`.
 pub fn run_attach(socket_path: &Path, opts: AttachOptions) -> Result<(), ClientError> {
     let mut client = HexomuxClient::connect(socket_path, "hexomux-cli-attach")?;
-    let (tref, _fps) = client.subscribe(
+    let sub_flags = if opts.read_only {
+        SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT | SubscribeFlags::READ_ONLY)
+    } else {
+        SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT)
+    };
+    let (tref, granted_priority, _fps) = client.subscribe_with_priority(
         opts.terminal_id,
         opts.incarnation,
         SubscriptionPriority::High,
         opts.max_fps,
-        SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        sub_flags,
     )?;
+
+    if !opts.read_only && granted_priority != SubscriptionPriority::High {
+        let _ = client.unsubscribe(tref.terminal_id);
+        return Err(ClientError::Server {
+            code: ErrorCode::ReadOnly,
+            terminal_ref: Some(tref),
+            message: format!(
+                "terminal {} already has an active interactive owner (use --read-only to observe)",
+                tref.terminal_id.0
+            ),
+        });
+    }
 
     let is_tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     let _pid_guard = AttachPidGuard::register(socket_path, tref.terminal_id).ok();
@@ -179,8 +196,8 @@ pub fn run_attach(socket_path: &Path, opts: AttachOptions) -> Result<(), ClientE
         None
     };
 
-    // Match remote PTY size to local TTY if attached interactively
-    if is_tty && !opts.no_resize {
+    // Match remote PTY size to local TTY only if attached as active interactive owner
+    if is_tty && !opts.read_only && !opts.no_resize {
         if let Ok(ws) = termios::tcgetwinsize(io::stdout()) {
             if ws.ws_col > 0 && ws.ws_row > 0 {
                 let _ = client.resize(tref, ws.ws_col, ws.ws_row);
@@ -189,6 +206,7 @@ pub fn run_attach(socket_path: &Path, opts: AttachOptions) -> Result<(), ClientE
     }
 
     let max_frame = client.welcome().max_frame_payload_len;
+    let max_paste = client.welcome().max_paste_len as usize;
     let conn = client.into_conn();
     let stream = conn.into_inner();
     let write_stream = stream
@@ -198,6 +216,7 @@ pub fn run_attach(socket_path: &Path, opts: AttachOptions) -> Result<(), ClientE
 
     let stop = Arc::new(AtomicBool::new(false));
     let resize_flag = Arc::new(AtomicBool::new(false));
+    let shared_ref = Arc::new(std::sync::Mutex::new(tref));
 
     // Background signal watcher (SIGUSR1 = detach, SIGTERM/SIGHUP = detach, SIGWINCH = resize)
     let sig_stop = Arc::clone(&stop);
@@ -210,10 +229,14 @@ pub fn run_attach(socket_path: &Path, opts: AttachOptions) -> Result<(), ClientE
             return;
         };
         rt.block_on(async move {
-            let mut usr1 = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).ok();
-            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-            let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
-            let mut winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok();
+            let mut usr1 =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1()).ok();
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+            let mut hup =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+            let mut winch =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change()).ok();
             loop {
                 if sig_stop.load(Ordering::Relaxed) {
                     break;
@@ -253,14 +276,19 @@ pub fn run_attach(socket_path: &Path, opts: AttachOptions) -> Result<(), ClientE
     writer_conn.set_max_frame_payload(max_frame);
     let writer = Arc::new(std::sync::Mutex::new((writer_conn, 100u32)));
 
-    // Spawn stdin forwarding thread if input is enabled
-    if !opts.read_only {
+    // Spawn stdin reader thread:
+    // - Interactive owner: forwards keystrokes & bounded bracketed pastes, detaches on detach_byte
+    // - Read-only TTY observer: listens ONLY for detach_byte, never forwards any input
+    if !opts.read_only || (is_tty && opts.detach_byte.is_some()) {
         let in_stop = Arc::clone(&stop);
         let in_writer = Arc::clone(&writer);
+        let in_ref = Arc::clone(&shared_ref);
         let detach_byte = opts.detach_byte;
+        let read_only = opts.read_only;
         std::thread::spawn(move || {
             let mut stdin = io::stdin();
             let mut buf = [0u8; 4096];
+            let mut parser = StdinPasteParser::new(max_paste);
             while !in_stop.load(Ordering::Relaxed) {
                 match stdin.read(&mut buf) {
                     Ok(0) => {
@@ -269,16 +297,35 @@ pub fn run_attach(socket_path: &Path, opts: AttachOptions) -> Result<(), ClientE
                     }
                     Ok(n) => {
                         let slice = &buf[..n];
-                        if let Some(db) = detach_byte {
-                            if let Some(pos) = slice.iter().position(|&b| b == db) {
-                                if pos > 0 {
-                                    send_input(&in_writer, tref, slice[..pos].to_vec());
+                        if read_only {
+                            if let Some(db) = detach_byte {
+                                if slice.contains(&db) {
+                                    in_stop.store(true, Ordering::SeqCst);
+                                    break;
                                 }
-                                in_stop.store(true, Ordering::SeqCst);
-                                break;
+                            }
+                            continue;
+                        }
+
+                        let cur_ref = *in_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        for event in parser.feed(slice, detach_byte) {
+                            match event {
+                                StdinEvent::Raw(bytes) => {
+                                    if !bytes.is_empty() {
+                                        send_input(&in_writer, cur_ref, bytes);
+                                    }
+                                }
+                                StdinEvent::Paste(data) => {
+                                    if !data.is_empty() {
+                                        send_paste(&in_writer, cur_ref, data);
+                                    }
+                                }
+                                StdinEvent::Detach => {
+                                    in_stop.store(true, Ordering::SeqCst);
+                                    return;
+                                }
                             }
                         }
-                        send_input(&in_writer, tref, slice.to_vec());
                     }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
@@ -297,7 +344,8 @@ pub fn run_attach(socket_path: &Path, opts: AttachOptions) -> Result<(), ClientE
     let mut last_seq = 0u64;
 
     while !stop.load(Ordering::Relaxed) {
-        if is_tty && !opts.no_resize && resize_flag.swap(false, Ordering::SeqCst) {
+        if is_tty && !opts.read_only && !opts.no_resize && resize_flag.swap(false, Ordering::SeqCst)
+        {
             if let Ok(ws) = termios::tcgetwinsize(io::stdout()) {
                 if ws.ws_col > 0 && ws.ws_row > 0 {
                     send_resize(&writer, current_ref, ws.ws_col, ws.ws_row);
@@ -315,6 +363,7 @@ pub fn run_attach(socket_path: &Path, opts: AttachOptions) -> Result<(), ClientE
                     ..
                 } => {
                     current_ref = terminal_ref;
+                    *shared_ref.lock().unwrap_or_else(|e| e.into_inner()) = terminal_ref;
                     last_seq = frame_seq;
                     frames_received += 1;
                     if is_tty {
@@ -338,6 +387,7 @@ pub fn run_attach(socket_path: &Path, opts: AttachOptions) -> Result<(), ClientE
                     ..
                 } => {
                     current_ref = terminal_ref;
+                    *shared_ref.lock().unwrap_or_else(|e| e.into_inner()) = terminal_ref;
                     if last_seq != 0 && base_seq != last_seq {
                         send_resync(&writer, current_ref, last_seq);
                         continue;
@@ -396,6 +446,137 @@ pub fn run_attach(socket_path: &Path, opts: AttachOptions) -> Result<(), ClientE
     Ok(())
 }
 
+enum StdinEvent {
+    Raw(Vec<u8>),
+    Paste(Vec<u8>),
+    Detach,
+}
+
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+struct StdinPasteParser {
+    in_paste: bool,
+    pending: Vec<u8>,
+    paste_buf: Vec<u8>,
+    paste_overflow: bool,
+    max_paste: usize,
+}
+
+impl StdinPasteParser {
+    fn new(max_paste: usize) -> Self {
+        Self {
+            in_paste: false,
+            pending: Vec::new(),
+            paste_buf: Vec::new(),
+            paste_overflow: false,
+            max_paste,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8], detach_byte: Option<u8>) -> Vec<StdinEvent> {
+        self.pending.extend_from_slice(bytes);
+        let mut out = Vec::new();
+
+        loop {
+            if !self.in_paste {
+                if let Some(pos) = find_subslice(&self.pending, PASTE_START) {
+                    let before: Vec<u8> = self.pending.drain(..pos).collect();
+                    self.pending.drain(..PASTE_START.len());
+                    if emit_raw_checking_detach(&before, detach_byte, &mut out) {
+                        return out;
+                    }
+                    self.in_paste = true;
+                    self.paste_buf.clear();
+                    self.paste_overflow = false;
+                    continue;
+                }
+                let keep = partial_suffix_len(&self.pending, PASTE_START);
+                let flush_len = self.pending.len().saturating_sub(keep);
+                if flush_len > 0 {
+                    let chunk: Vec<u8> = self.pending.drain(..flush_len).collect();
+                    if emit_raw_checking_detach(&chunk, detach_byte, &mut out) {
+                        return out;
+                    }
+                }
+                break;
+            } else {
+                if let Some(pos) = find_subslice(&self.pending, PASTE_END) {
+                    let chunk: Vec<u8> = self.pending.drain(..pos).collect();
+                    self.pending.drain(..PASTE_END.len());
+                    self.append_paste_bounded(&chunk);
+                    if !self.paste_overflow {
+                        out.push(StdinEvent::Paste(std::mem::take(&mut self.paste_buf)));
+                    } else {
+                        self.paste_buf.clear();
+                    }
+                    self.in_paste = false;
+                    self.paste_overflow = false;
+                    continue;
+                }
+                let keep = partial_suffix_len(&self.pending, PASTE_END);
+                let flush_len = self.pending.len().saturating_sub(keep);
+                if flush_len > 0 {
+                    let chunk: Vec<u8> = self.pending.drain(..flush_len).collect();
+                    self.append_paste_bounded(&chunk);
+                }
+                break;
+            }
+        }
+
+        out
+    }
+
+    fn append_paste_bounded(&mut self, chunk: &[u8]) {
+        if self.paste_overflow {
+            return;
+        }
+        if self.paste_buf.len().saturating_add(chunk.len()) > self.max_paste {
+            self.paste_overflow = true;
+            self.paste_buf.clear();
+            return;
+        }
+        self.paste_buf.extend_from_slice(chunk);
+    }
+}
+
+fn emit_raw_checking_detach(
+    chunk: &[u8],
+    detach_byte: Option<u8>,
+    out: &mut Vec<StdinEvent>,
+) -> bool {
+    if let Some(db) = detach_byte {
+        if let Some(pos) = chunk.iter().position(|&b| b == db) {
+            if pos > 0 {
+                out.push(StdinEvent::Raw(chunk[..pos].to_vec()));
+            }
+            out.push(StdinEvent::Detach);
+            return true;
+        }
+    }
+    if !chunk.is_empty() {
+        out.push(StdinEvent::Raw(chunk.to_vec()));
+    }
+    false
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn partial_suffix_len(buf: &[u8], marker: &[u8]) -> usize {
+    let max_k = buf.len().min(marker.len().saturating_sub(1));
+    for k in (1..=max_k).rev() {
+        if buf[buf.len() - k..] == marker[..k] {
+            return k;
+        }
+    }
+    0
+}
+
 fn send_input(
     writer: &Arc<std::sync::Mutex<(FramedConn<std::os::unix::net::UnixStream>, u32)>>,
     terminal_ref: TerminalRef,
@@ -411,6 +592,20 @@ fn send_input(
                 bytes,
             },
         );
+    }
+}
+
+fn send_paste(
+    writer: &Arc<std::sync::Mutex<(FramedConn<std::os::unix::net::UnixStream>, u32)>>,
+    terminal_ref: TerminalRef,
+    data: Vec<u8>,
+) {
+    if let Ok(mut guard) = writer.lock() {
+        let req_id = guard.1;
+        guard.1 = guard.1.wrapping_add(1).max(1);
+        let _ = guard
+            .0
+            .send_message(req_id, &Message::InputPaste { terminal_ref, data });
     }
 }
 
@@ -456,7 +651,7 @@ fn send_resync(
 
 fn render_snapshot(buf: &mut String, rows: &[GridRow], cursor: CursorState) {
     buf.clear();
-    buf.push_str("\x1b[?2026h\x1b[?25l");
+    buf.push_str("\x1b[?2026h\x1b[?25l\x1b[2J");
     for (y, row) in rows.iter().enumerate() {
         render_row(buf, y as u16, row);
     }
@@ -483,7 +678,7 @@ fn render_row(buf: &mut String, y: u16, row: &GridRow) {
             continue;
         }
         if cell.style != cur_style {
-            write_sgr(buf, cell.style);
+            write_sgr_codes(buf, cell.style);
             cur_style = cell.style;
         }
         match &cell.content {
@@ -493,75 +688,6 @@ fn render_row(buf: &mut String, y: u16, row: &GridRow) {
         }
     }
     buf.push_str("\x1b[0m");
-}
-
-fn write_sgr(buf: &mut String, style: CellStyle) {
-    use std::fmt::Write as _;
-    buf.push_str("\x1b[0");
-    let a = style.attrs.0;
-    if (a & CellAttrs::BOLD) != 0 {
-        buf.push_str(";1");
-    }
-    if (a & CellAttrs::FAINT) != 0 {
-        buf.push_str(";2");
-    }
-    if (a & CellAttrs::ITALIC) != 0 {
-        buf.push_str(";3");
-    }
-    if (a & CellAttrs::UNDERLINE_SINGLE) != 0 {
-        buf.push_str(";4");
-    } else if (a & CellAttrs::UNDERLINE_DOUBLE) != 0 {
-        buf.push_str(";4:2");
-    } else if (a & CellAttrs::UNDERLINE_CURLY) != 0 {
-        buf.push_str(";4:3");
-    } else if (a & CellAttrs::UNDERLINE_DOTTED) != 0 {
-        buf.push_str(";4:4");
-    } else if (a & CellAttrs::UNDERLINE_DASHED) != 0 {
-        buf.push_str(";4:5");
-    }
-    if (a & CellAttrs::BLINK) != 0 {
-        buf.push_str(";5");
-    }
-    if (a & CellAttrs::INVERSE) != 0 {
-        buf.push_str(";7");
-    }
-    if (a & CellAttrs::INVISIBLE) != 0 {
-        buf.push_str(";8");
-    }
-    if (a & CellAttrs::STRIKETHROUGH) != 0 {
-        buf.push_str(";9");
-    }
-    if (a & CellAttrs::OVERLINE) != 0 {
-        buf.push_str(";53");
-    }
-    match style.fg {
-        Color::Default => {}
-        Color::Indexed(i) => {
-            let _ = write!(buf, ";38;5;{i}");
-        }
-        Color::Rgb(r, g, b) => {
-            let _ = write!(buf, ";38;2;{r};{g};{b}");
-        }
-    }
-    match style.bg {
-        Color::Default => {}
-        Color::Indexed(i) => {
-            let _ = write!(buf, ";48;5;{i}");
-        }
-        Color::Rgb(r, g, b) => {
-            let _ = write!(buf, ";48;2;{r};{g};{b}");
-        }
-    }
-    match style.underline_color {
-        Color::Default => {}
-        Color::Indexed(i) => {
-            let _ = write!(buf, ";58;5;{i}");
-        }
-        Color::Rgb(r, g, b) => {
-            let _ = write!(buf, ";58;2;{r};{g};{b}");
-        }
-    }
-    buf.push('m');
 }
 
 fn render_cursor(buf: &mut String, cursor: CursorState) {
@@ -585,5 +711,35 @@ fn render_cursor(buf: &mut String, cursor: CursorState) {
         buf.push_str("\x1b[?25h");
     } else {
         buf.push_str("\x1b[?25l");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stdin_paste_parser_splits_raw_paste_and_detach_across_chunks() {
+        let mut parser = StdinPasteParser::new(16);
+
+        // Split paste start across two chunks + detach byte inside paste must NOT detach!
+        let ev1 = parser.feed(b"ab\x1b[20", Some(0x1d));
+        assert!(matches!(ev1.as_slice(), [StdinEvent::Raw(r)] if r == b"ab"));
+
+        let ev2 = parser.feed(b"0~hi\x1dthere\x1b[201~xy", Some(0x1d));
+        assert_eq!(ev2.len(), 2);
+        assert!(matches!(&ev2[0], StdinEvent::Paste(p) if p == b"hi\x1dthere"));
+        assert!(matches!(&ev2[1], StdinEvent::Raw(r) if r == b"xy"));
+
+        // Oversized paste (>16 bytes) is dropped safely without crashing or detaching
+        let ev3 = parser.feed(b"\x1b[200~0123456789abcdefOVERFLOW\x1b[201~ok", Some(0x1d));
+        assert!(matches!(ev3.as_slice(), [StdinEvent::Raw(r)] if r == b"ok"));
+
+        // Detach outside paste triggers Detach
+        let ev4 = parser.feed(b"z\x1dafter", Some(0x1d));
+        assert_eq!(ev4.len(), 2);
+        assert!(matches!(&ev4[0], StdinEvent::Raw(r) if r == b"z"));
+        assert!(matches!(&ev4[1], StdinEvent::Detach));
     }
 }
