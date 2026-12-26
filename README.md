@@ -1,40 +1,48 @@
 # hexomux
 
-Standalone Rust terminal multiplexer with native grid streaming and zero HexoKit dependency.
+Standalone Rust terminal multiplexer with native grid streaming (`libghostty-vt`) and zero HexoKit or tmux dependency.
 
 ## Workspace Layout
 
 - `docs/protocol-v1.md` — Frozen **Wire Protocol v1 (`HMXP`)** binary specification.
 - `crates/hexomux-proto` — Zero-dependency pure-Rust implementation of Wire Protocol v1 types, framing, fragmentation/reassembly, and Unix domain socket transport.
+- `crates/hexomux-daemon` — Standalone `hexomuxd` daemon owning PTYs and child processes directly on sharded `!Send` Tokio `LocalSet` workers backed by `libghostty-vt`, with atomic plain-JSON restorable terminal manifest persistence and live `GRID_SNAPSHOT` / dirty-row `GRID_UPDATE` streaming.
+- `crates/hexomux` — Standalone `hexomux` CLI (`daemon`, `create`, `list`, `attach`, `detach`, `signal`, `wait`, `respawn`, `close`, `ping`).
+- `crates/hexomux-oracle` — Independent headless differential test client (`hexomux-oracle`, zero daemon crate dependency) verifying screens, truecolor/BCE, wide CJK, emoji/graphemes, erase, scroll, wrap, resize, fragmentation, multi-subscriber coalescing, reconnect/resync, restart/restorable manifest, CLI lifecycle, and zero-leak teardown.
 - `crates/hexomux-mock` — Golden binary fixture corpus builder/verifier, standalone multi-terminal mock server (`hexomux-mock-server`), and smoke decoder client (`hexomux-smoke-client`).
 - `crates/hexomux-viewer` — Standalone desktop & headless software visual test viewer (`hexomux-viewer`) supporting offline `.hmx` fixture replay and live Unix-socket inspection with zero HexoKit or browser dependency.
-- `fixtures/v1/` — Checked-in deterministic binary `.hmx` wire fixtures covering normal/alternate screens, truecolor, wide CJK, emoji/graphemes, soft wraps, cursor shapes, and interleaved fragmented streams.
+- `fixtures/v1/` — Checked-in deterministic binary `.hmx` wire fixtures.
+- `scripts/verify-headless.sh` — One-command standalone headless verification suite.
+- `scripts/build-ghostty-vt-linux.sh` — Linux helper to build and cache the pinned `libghostty-vt` 1.0.1 static archive using Zig 0.17.x (macOS links the official prebuilt XCFramework automatically).
 
 ## Quickstart
 
-Run the full test suite (round-trip encode/decode, framing limits, unknown-version rejection, fixture verification, and 1/16/64/100/256-terminal UDS streaming):
+### One-Command Headless Verification
+
+On macOS, `libghostty-vt` links the official prebuilt XCFramework automatically. On Linux, either put Zig 0.17.x on `PATH` or build/cache `libghostty-vt.a` once with `./scripts/build-ghostty-vt-linux.sh`:
 
 ```bash
-cargo test --workspace
+./scripts/verify-headless.sh
 ```
 
-Run the standalone mock server streaming 256 synthetic terminals over a local Unix domain socket and verify it with the smoke decoder client:
+### Using `hexomuxd` and `hexomux` CLI
 
 ```bash
-# Terminal 1: start standalone v1 mock server
-cargo run -p hexomux-mock --bin hexomux-mock-server -- \
-  --socket /tmp/hexomux-mock.sock --terminals 256 --fps 30
+# Start the standalone daemon
+hexomux daemon --state-dir /tmp/hexomux-demo
 
-# Terminal 2: run standalone smoke decoder client
-cargo run -p hexomux-mock --bin hexomux-smoke-client -- \
-  --socket /tmp/hexomux-mock.sock --frames 300
+# Create, list, attach (Ctrl-] to detach), detach, signal, wait, respawn, close
+hexomux --socket /tmp/hexomux-demo/hexomux.sock create --cols 120 --rows 40 --label role=shell
+hexomux --socket /tmp/hexomux-demo/hexomux.sock list
+hexomux --socket /tmp/hexomux-demo/hexomux.sock attach 1001
+hexomux --socket /tmp/hexomux-demo/hexomux.sock detach 1001
+hexomux --socket /tmp/hexomux-demo/hexomux.sock signal 1001 TERM
+hexomux --socket /tmp/hexomux-demo/hexomux.sock wait 1001
+hexomux --socket /tmp/hexomux-demo/hexomux.sock respawn 1001
+hexomux --socket /tmp/hexomux-demo/hexomux.sock close 1001
 ```
 
-Regenerate the deterministic golden fixtures (verified byte-for-byte in `cargo test`):
-
-```bash
-cargo run -p hexomux-mock --bin gen-fixtures
-```
+On daemon restart, descriptors persisted in `manifest.json` are reloaded honestly as `exited(restorable)` without ever silently launching commands on boot; call `hexomux respawn <id>` to launch a fresh incarnation.
 
 ## Standalone Visual Test Viewer (`hexomux-viewer`)
 
@@ -49,7 +57,7 @@ Connect live to a running `hexomux` or `hexomux-mock-server` Unix domain socket:
 
 ```bash
 cargo run -p hexomux-viewer --bin hexomux-viewer -- \
-  --socket /tmp/hexomux-mock.sock
+  --socket /tmp/hexomux-demo/hexomux.sock
 ```
 
 Render headless PNG screenshots of all golden fixtures (for CI / visual truth inspection without a display):

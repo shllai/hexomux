@@ -13,8 +13,35 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  ghostty-vt-linux:
+    name: Cache libghostty-vt (linux-x86_64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Restore cached libghostty-vt.a
+        id: cache-ghostty-vt
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/hexomux-ghostty-vt/1.0.1/linux-x86_64
+          key: libghostty-vt-1.0.1-linux-x86_64-v1
+
+      - name: Install Zig 0.17.1 and build libghostty-vt.a (cache miss only)
+        if: steps.cache-ghostty-vt.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          ZIG_DIR="${RUNNER_TEMP}/zig-0.17.1"
+          mkdir -p "$ZIG_DIR"
+          curl -fsSL https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz \
+            | tar -xJ --strip-components=1 -C "$ZIG_DIR"
+          export ZIG="${ZIG_DIR}/zig"
+          ./scripts/build-ghostty-vt-linux.sh
+
   check:
     name: ${{ matrix.os }}
+    needs: [ghostty-vt-linux]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 6
     strategy:
@@ -26,33 +53,27 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Restore cached libghostty-vt.a (Linux)
+        if: runner.os == 'Linux'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/hexomux-ghostty-vt/1.0.1/linux-x86_64
+          key: libghostty-vt-1.0.1-linux-x86_64-v1
+          fail-on-cache-miss: true
+
+      - name: Configure GHOSTTY_VT_LIB_DIR (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          echo "GHOSTTY_VT_LIB_DIR=${HOME}/.cache/hexomux-ghostty-vt/1.0.1/linux-x86_64/lib" >> "$GITHUB_ENV"
+          echo "GHOSTTY_VT_INCLUDE_DIR=${HOME}/.cache/hexomux-ghostty-vt/1.0.1/linux-x86_64/include" >> "$GITHUB_ENV"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
-      - name: Format check
-        run: cargo fmt --all -- --check
-
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: Test workspace
-        run: cargo test --workspace
-
-      - name: Standalone mock server + smoke client verification (256 terminals)
-        run: |
-          set -euo pipefail
-          cargo build --workspace --bins
-          SOCK="${RUNNER_TEMP}/hexomux-ci-smoke.sock"
-          ./target/debug/hexomux-mock-server --socket "$SOCK" --terminals 256 --fps 30 &
-          SERVER_PID=$!
-          trap 'kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; rm -f "$SOCK"' EXIT
-          for _ in $(seq 1 50); do
-            [ -S "$SOCK" ] && break
-            sleep 0.05
-          done
-          ./target/debug/hexomux-smoke-client --socket "$SOCK" --frames 300 --timeout-secs 10
+      - name: Run standalone headless verification suite
+        run: ./scripts/verify-headless.sh
 
       - name: Standalone visual viewer headless verification (fixtures + live socket)
         run: |

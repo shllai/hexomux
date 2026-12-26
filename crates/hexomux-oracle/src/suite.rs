@@ -1,0 +1,1759 @@
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use hexomux_proto::{
+    connect_unix_stream, read_frame, write_frame, Capabilities, CellAttrs, CellContent, CellWidth,
+    Color, CursorShape, ErrorCode, FragmentReassembler, FrameFlags, FramedConn, Message,
+    ProtocolError, ScreenKind, SignalKind, SubscribeFlags, SubscriptionPriority, TerminalId,
+    TerminalModes, TerminalRef, TerminalState, DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+    MIN_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION_V1,
+};
+use rustix::process::{kill_process, test_kill_process, Pid, Signal};
+
+use crate::grid::{assert_grids_equal, ReferenceVt, WireGrid};
+
+static RUN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Configuration for running the independent headless oracle suite.
+#[derive(Debug, Clone)]
+pub struct OracleConfig {
+    pub daemon_bin: PathBuf,
+    pub cli_bin: PathBuf,
+    pub filter: Option<String>,
+}
+
+/// Result of a single named oracle check.
+#[derive(Debug, Clone)]
+pub struct CheckOutcome {
+    pub name: &'static str,
+    pub elapsed: Duration,
+    pub result: Result<String, String>,
+}
+
+struct TempWorkspace {
+    root: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(tag: &str) -> Result<Self, String> {
+        let seq = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("hexomux-oracle-{tag}-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).map_err(|e| format!("failed to create temp dir: {e}"))?;
+        Ok(Self { root })
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    fn write_bytes(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+        let p = self.path(name);
+        fs::write(&p, bytes).map_err(|e| format!("failed to write {}: {e}", p.display()))?;
+        Ok(p)
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// External `hexomuxd` child process wrapper (black-box, zero daemon crate dependency).
+struct ExternalDaemon {
+    child: Option<Child>,
+}
+
+impl ExternalDaemon {
+    fn start(daemon_bin: &Path, socket_path: &Path, manifest_path: &Path) -> Result<Self, String> {
+        let child = Command::new(daemon_bin)
+            .arg("--socket")
+            .arg(socket_path)
+            .arg("--manifest")
+            .arg(manifest_path)
+            .arg("--default-fps")
+            .arg("120")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn {}: {e}", daemon_bin.display()))?;
+
+        let mut daemon = Self { child: Some(child) };
+
+        // Wait until the Unix socket accepts a connection (up to 5s)
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if socket_path.exists() && connect_unix_stream(socket_path).is_ok() {
+                return Ok(daemon);
+            }
+            if let Some(ref mut c) = daemon.child {
+                if let Ok(Some(status)) = c.try_wait() {
+                    return Err(format!("hexomuxd exited prematurely with {status}"));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(format!(
+            "timed out waiting for hexomuxd socket at {}",
+            socket_path.display()
+        ))
+    }
+
+    fn stop_gracefully(&mut self) -> Result<(), String> {
+        let Some(mut child) = self.child.take() else {
+            return Ok(());
+        };
+        if let Some(pid) = Pid::from_raw(child.id() as i32) {
+            let _ = kill_process(pid, Signal::TERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() {
+                        return Err(format!("hexomuxd exited with non-zero status: {status}"));
+                    }
+                    return Ok(());
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => return Err(format!("wait on hexomuxd failed: {e}")),
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        Err("hexomuxd did not exit cleanly within 5s of SIGTERM".into())
+    }
+}
+
+impl Drop for ExternalDaemon {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            if let Some(pid) = Pid::from_raw(child.id() as i32) {
+                let _ = kill_process(pid, Signal::TERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Independent Wire Protocol v1 oracle client built solely on `hexomux-proto`.
+struct OracleConn {
+    conn: FramedConn<UnixStream>,
+    next_req_id: u32,
+}
+
+impl OracleConn {
+    fn connect(
+        socket_path: &Path,
+        caps: Capabilities,
+        max_frame_payload_len: u32,
+    ) -> Result<Self, String> {
+        let stream = connect_unix_stream(socket_path)
+            .map_err(|e| format!("connect {} failed: {e}", socket_path.display()))?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+
+        let mut conn = FramedConn::new(stream);
+        conn.set_max_frame_payload(max_frame_payload_len);
+        conn.send_message(
+            1,
+            &Message::Hello {
+                client_min_version: PROTOCOL_VERSION_V1,
+                client_max_version: PROTOCOL_VERSION_V1,
+                capabilities: caps,
+                max_frame_payload_len,
+                client_name: "hexomux-oracle".into(),
+            },
+        )
+        .map_err(|e| format!("HELLO failed: {e}"))?;
+
+        let (_, msg) = conn
+            .recv_message()
+            .map_err(|e| format!("WELCOME recv failed: {e}"))?;
+        match msg {
+            Message::Welcome {
+                negotiated_version,
+                max_frame_payload_len: negotiated_max,
+                ..
+            } => {
+                if negotiated_version != PROTOCOL_VERSION_V1 {
+                    return Err(format!("unexpected protocol version {negotiated_version}"));
+                }
+                conn.set_max_frame_payload(negotiated_max);
+                Ok(Self {
+                    conn,
+                    next_req_id: 2,
+                })
+            }
+            other => Err(format!("expected WELCOME, got {other:?}")),
+        }
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_req_id;
+        self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn rpc(&mut self, msg: &Message, grid: Option<&mut WireGrid>) -> Result<Message, String> {
+        let req_id = self.alloc_id();
+        self.conn
+            .send_message(req_id, msg)
+            .map_err(|e| format!("send {:?} failed: {e}", msg.opcode()))?;
+
+        let mut grid_opt = grid;
+        loop {
+            let (resp_id, resp) = self
+                .conn
+                .recv_message()
+                .map_err(|e| format!("recv reply to {:?} failed: {e}", msg.opcode()))?;
+            if resp_id == 0 {
+                if let Some(ref mut g) = grid_opt {
+                    g.apply(&resp)?;
+                }
+                continue;
+            }
+            if resp_id != req_id {
+                continue;
+            }
+            if let Message::Error { code, message, .. } = resp {
+                return Err(format!("server error {code:?}: {message}"));
+            }
+            return Ok(resp);
+        }
+    }
+
+    fn rpc_expect_error(&mut self, msg: &Message) -> Result<ErrorCode, String> {
+        let req_id = self.alloc_id();
+        self.conn
+            .send_message(req_id, msg)
+            .map_err(|e| format!("send {:?} failed: {e}", msg.opcode()))?;
+        loop {
+            let (resp_id, resp) = self
+                .conn
+                .recv_message()
+                .map_err(|e| format!("recv error reply failed: {e}"))?;
+            if resp_id == 0 {
+                continue;
+            }
+            if resp_id == req_id {
+                return match resp {
+                    Message::Error { code, .. } => Ok(code),
+                    other => Err(format!("expected Error, got {other:?}")),
+                };
+            }
+        }
+    }
+
+    /// Pump incoming frames until `predicate(grid)` becomes true or `timeout` elapses.
+    fn wait_grid<F>(
+        &mut self,
+        grid: &mut WireGrid,
+        timeout: Duration,
+        mut predicate: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&WireGrid) -> bool,
+    {
+        if predicate(grid) {
+            return Ok(());
+        }
+        let deadline = Instant::now() + timeout;
+        let _ = self
+            .conn
+            .stream()
+            .set_read_timeout(Some(Duration::from_millis(50)));
+        let res = loop {
+            if predicate(grid) {
+                break Ok(());
+            }
+            if Instant::now() >= deadline {
+                break Err("timed out waiting for expected grid state".into());
+            }
+            match self.conn.recv_message() {
+                Ok((_, msg)) => {
+                    grid.apply(&msg)?;
+                }
+                Err(ProtocolError::Io(ref e))
+                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    continue;
+                }
+                Err(e) => break Err(format!("recv while waiting for grid failed: {e}")),
+            }
+        };
+        let _ = self
+            .conn
+            .stream()
+            .set_read_timeout(Some(Duration::from_secs(5)));
+        res
+    }
+
+    fn create_driver_terminal(
+        &mut self,
+        cols: u16,
+        rows: u16,
+        cwd: &Path,
+    ) -> Result<(TerminalRef, WireGrid), String> {
+        let script = "stty -opost -echo 2>/dev/null; printf 'READY\\r\\n'; \
+                      while IFS= read -r f; do \
+                        [ \"$f\" = \"QUIT\" ] && break; \
+                        cat \"$f\"; \
+                      done";
+        let resp = self.rpc(
+            &Message::TerminalCreate {
+                cols,
+                rows,
+                argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                env: Vec::new(),
+            },
+            None,
+        )?;
+        let tref = match resp {
+            Message::TerminalCreateResponse { info } => info.terminal_ref,
+            other => return Err(format!("expected TerminalCreateResponse, got {other:?}")),
+        };
+
+        let mut grid = WireGrid::default();
+        self.rpc(
+            &Message::Subscribe {
+                terminal_id: tref.terminal_id,
+                incarnation: Some(tref.incarnation),
+                priority: SubscriptionPriority::High,
+                max_fps: 120,
+                flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+            },
+            Some(&mut grid),
+        )?;
+
+        self.wait_grid(&mut grid, Duration::from_secs(4), |g| {
+            g.contains_text("READY")
+        })?;
+        Ok((tref, grid))
+    }
+
+    fn feed_driver_phase(
+        &mut self,
+        tref: TerminalRef,
+        grid: &mut WireGrid,
+        ws: &TempWorkspace,
+        phase_name: &str,
+        raw_bytes: &[u8],
+    ) -> Result<(), String> {
+        let file = ws.write_bytes(phase_name, raw_bytes)?;
+        let cmd = format!("{}\n", file.to_string_lossy());
+        self.rpc(
+            &Message::InputRaw {
+                terminal_ref: tref,
+                bytes: cmd.into_bytes(),
+            },
+            Some(grid),
+        )?;
+        Ok(())
+    }
+
+    fn close_terminal(&mut self, tref: TerminalRef) -> Result<(), String> {
+        self.rpc(
+            &Message::TerminalClose {
+                terminal_ref: tref,
+                force: true,
+            },
+            None,
+        )?;
+        Ok(())
+    }
+}
+
+/// Run the full independent headless differential verification suite.
+pub fn run_suite(cfg: &OracleConfig) -> Vec<CheckOutcome> {
+    type CheckFn = fn(&OracleConfig) -> Result<String, String>;
+    let checks: Vec<(&'static str, CheckFn)> = vec![
+        (
+            "normal_screen_sgr_cursor_modes",
+            check_normal_screen_sgr_cursor_modes,
+        ),
+        ("alternate_screen_switch", check_alternate_screen_switch),
+        ("truecolor_rgb_and_bce", check_truecolor_rgb_and_bce),
+        ("wide_cjk_and_spacer_head", check_wide_cjk_and_spacer_head),
+        (
+            "emoji_and_grapheme_clusters",
+            check_emoji_and_grapheme_clusters,
+        ),
+        ("erase_operations", check_erase_operations),
+        ("scroll_and_scroll_regions", check_scroll_and_scroll_regions),
+        (
+            "soft_wrap_and_resize_reflow",
+            check_soft_wrap_and_resize_reflow,
+        ),
+        (
+            "fragmented_frames_and_interleaving",
+            check_fragmented_frames_and_interleaving,
+        ),
+        (
+            "multi_subscriber_grid_streaming",
+            check_multi_subscriber_grid_streaming,
+        ),
+        (
+            "reconnect_resync_and_disconnect_survival",
+            check_reconnect_resync_and_disconnect_survival,
+        ),
+        (
+            "daemon_restart_manifest_restorable",
+            check_daemon_restart_manifest_restorable,
+        ),
+        (
+            "cli_lifecycle_and_clean_teardown",
+            check_cli_lifecycle_and_clean_teardown,
+        ),
+    ];
+
+    let mut outcomes = Vec::new();
+    for (name, func) in checks {
+        if let Some(ref f) = cfg.filter {
+            if !name.contains(f.as_str()) {
+                continue;
+            }
+        }
+        let t0 = Instant::now();
+        let result = func(cfg);
+        outcomes.push(CheckOutcome {
+            name,
+            elapsed: t0.elapsed(),
+            result,
+        });
+    }
+    outcomes
+}
+
+/// Helper: run a single-phase differential comparison starting from a clean screen reset.
+#[allow(clippy::too_many_arguments)]
+fn run_differential_phase(
+    client: &mut OracleConn,
+    tref: TerminalRef,
+    grid: &mut WireGrid,
+    ref_vt: &mut ReferenceVt,
+    ws: &TempWorkspace,
+    phase: &str,
+    payload: &[u8],
+    sentinel: &str,
+) -> Result<(), String> {
+    client.feed_driver_phase(tref, grid, ws, phase, payload)?;
+    ref_vt.feed(payload);
+    let expected = ref_vt.snapshot()?;
+
+    client.wait_grid(grid, Duration::from_secs(4), |g| {
+        g.contains_text(sentinel)
+            && g.screen == expected.screen
+            && g.cursor == expected.cursor
+            && g.modes == expected.modes
+    })?;
+    assert_grids_equal(phase, grid, &expected)
+}
+
+fn check_normal_screen_sgr_cursor_modes(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("normal")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+
+    let mut client =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    // Verify capability gating rejects unnegotiated CAP_SCROLLBACK opcode cleanly!
+    let err_code = client.rpc_expect_error(&Message::ScrollbackGet {
+        terminal_ref: TerminalRef::new(1, 1),
+        offset_from_bottom: 0,
+        limit: 10,
+    })?;
+    if err_code != ErrorCode::CapabilityNotNegotiated {
+        return Err(format!(
+            "expected CapabilityNotNegotiated for unnegotiated SCROLLBACK_GET, got {err_code:?}"
+        ));
+    }
+
+    let (tref, mut grid) = client.create_driver_terminal(80, 24, &ws.root)?;
+    let mut ref_vt = ReferenceVt::new(80, 24)?;
+    ref_vt.feed(b"READY\r\n");
+
+    let payload = concat!(
+        "\x1b[2J\x1b[H",
+        "\x1b[1mBOLD\x1b[0m ",
+        "\x1b[2mFAINT\x1b[0m ",
+        "\x1b[3mITALIC\x1b[0m ",
+        "\x1b[4mUL\x1b[0m ",
+        "\x1b[7mINV\x1b[0m ",
+        "\x1b[9mSTRIKE\x1b[0m ",
+        "\x1b[53mOVER\x1b[0m\r\n",
+        "\x1b[38;5;196mRED256\x1b[48;5;21mBLUEBG\x1b[0m\r\n",
+        "\x1b[?1h\x1b[?2004h\x1b[?1000h\x1b[?1006h",
+        "\x1b[5 q", // blinking bar cursor
+        "DONE_NORMAL"
+    )
+    .as_bytes();
+
+    run_differential_phase(
+        &mut client,
+        tref,
+        &mut grid,
+        &mut ref_vt,
+        &ws,
+        "p1.bin",
+        payload,
+        "DONE_NORMAL",
+    )?;
+
+    if grid.cursor.shape != CursorShape::Bar || !grid.cursor.blinking {
+        return Err(format!("unexpected cursor state: {:?}", grid.cursor));
+    }
+    if (grid.modes.0 & TerminalModes::BRACKETED_PASTE) == 0
+        || (grid.modes.0 & TerminalModes::APPLICATION_CURSOR_KEYS) == 0
+        || (grid.modes.0 & TerminalModes::MOUSE_SGR_EXT) == 0
+    {
+        return Err(format!(
+            "missing expected mode bits in 0x{:08x}",
+            grid.modes.0
+        ));
+    }
+
+    // Cursor hidden test
+    let hide_payload = b"\x1b[?25l\x1b[4;1HHIDDEN_CUR";
+    run_differential_phase(
+        &mut client,
+        tref,
+        &mut grid,
+        &mut ref_vt,
+        &ws,
+        "p2.bin",
+        hide_payload,
+        "HIDDEN_CUR",
+    )?;
+    if grid.cursor.visible {
+        return Err("expected cursor.visible == false after CSI ? 25 l".into());
+    }
+
+    client.close_terminal(tref)?;
+    daemon.stop_gracefully()?;
+    Ok(format!(
+        "exact cell+cursor+mode match (snaps={}, updates={})",
+        grid.snapshots_received, grid.updates_received
+    ))
+}
+
+fn check_alternate_screen_switch(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("altscreen")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+    let mut client =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+
+    let (tref, mut grid) = client.create_driver_terminal(60, 16, &ws.root)?;
+    let mut ref_vt = ReferenceVt::new(60, 16)?;
+    ref_vt.feed(b"READY\r\n");
+
+    let normal_bytes = b"\x1b[2J\x1b[HPRIMARY_LINE_0\r\nPRIMARY_LINE_1";
+    run_differential_phase(
+        &mut client,
+        tref,
+        &mut grid,
+        &mut ref_vt,
+        &ws,
+        "norm.bin",
+        normal_bytes,
+        "PRIMARY_LINE_1",
+    )?;
+
+    let snaps_before_alt = grid.snapshots_received;
+    let enter_alt = b"\x1b[?1049h\x1b[H\x1b[32mALT_SCREEN_TOP\x1b[0m";
+    run_differential_phase(
+        &mut client,
+        tref,
+        &mut grid,
+        &mut ref_vt,
+        &ws,
+        "alt1.bin",
+        enter_alt,
+        "ALT_SCREEN_TOP",
+    )?;
+    if grid.screen != ScreenKind::Alternate || grid.snapshots_received <= snaps_before_alt {
+        return Err("entering alternate screen must emit an atomic GRID_SNAPSHOT".into());
+    }
+
+    // Dirty-row update inside alt screen
+    let updates_before = grid.updates_received;
+    let alt_delta = b"\x1b[5;1HALT_DELTA_ROW_5";
+    run_differential_phase(
+        &mut client,
+        tref,
+        &mut grid,
+        &mut ref_vt,
+        &ws,
+        "alt2.bin",
+        alt_delta,
+        "ALT_DELTA_ROW_5",
+    )?;
+    if grid.updates_received <= updates_before {
+        return Err("expected incremental GRID_UPDATE inside alt screen".into());
+    }
+
+    // Leave alt screen -> atomic snapshot restoring primary screen
+    let snaps_before_leave = grid.snapshots_received;
+    let leave_alt = b"\x1b[?1049l\x1b[3;1HRESTORED_OK";
+    run_differential_phase(
+        &mut client,
+        tref,
+        &mut grid,
+        &mut ref_vt,
+        &ws,
+        "alt3.bin",
+        leave_alt,
+        "RESTORED_OK",
+    )?;
+    if grid.screen != ScreenKind::Normal || grid.snapshots_received <= snaps_before_leave {
+        return Err("leaving alternate screen must emit an atomic GRID_SNAPSHOT".into());
+    }
+    if !grid.contains_text("PRIMARY_LINE_0") || grid.contains_text("ALT_SCREEN_TOP") {
+        return Err("primary screen contents were not cleanly restored".into());
+    }
+
+    client.close_terminal(tref)?;
+    daemon.stop_gracefully()?;
+    Ok("Normal <-> Alternate atomic snapshot transitions & restore verified".into())
+}
+
+fn check_truecolor_rgb_and_bce(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("truecolor")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+    let mut client =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+
+    let (tref, mut grid) = client.create_driver_terminal(64, 12, &ws.root)?;
+    let mut ref_vt = ReferenceVt::new(64, 12)?;
+    ref_vt.feed(b"READY\r\n");
+
+    let mut payload = String::from("\x1b[2J\x1b[H");
+    for x in 0..32u8 {
+        let r = x * 8;
+        let g = 255 - x * 8;
+        let b = (x * 5) % 255;
+        payload.push_str(&format!("\x1b[38;2;{r};{g};{b};48;2;{b};{r};{g}m#"));
+    }
+    payload.push_str("\x1b[0m\r\n");
+    // Colored curly underline + dashed underline
+    payload.push_str("\x1b[4:3;58;2;255;128;0mCURLY\x1b[4:5;58;2;0;200;255mDASH\x1b[0m\r\n");
+    // BCE RGB background fill with EL (CSI K)
+    payload.push_str("\x1b[48;2;33;66;99mBCE\x1b[K\x1b[0m\r\nTC_DONE");
+
+    run_differential_phase(
+        &mut client,
+        tref,
+        &mut grid,
+        &mut ref_vt,
+        &ws,
+        "tc.bin",
+        payload.as_bytes(),
+        "TC_DONE",
+    )?;
+
+    // Explicit semantic checks on RGB, colored curly underline, and BCE empty cells
+    let curly_cell = &grid.rows_data[1].cells[0];
+    if curly_cell.style.underline_color != Color::Rgb(255, 128, 0)
+        || (curly_cell.style.attrs.0 & CellAttrs::UNDERLINE_CURLY) == 0
+    {
+        return Err(format!("curly underline cell mismatch: {curly_cell:?}"));
+    }
+    let bce_empty = &grid.rows_data[2].cells[20];
+    if bce_empty.content != CellContent::Empty || bce_empty.style.bg != Color::Rgb(33, 66, 99) {
+        return Err(format!("BCE RGB background cell mismatch: {bce_empty:?}"));
+    }
+
+    client.close_terminal(tref)?;
+    daemon.stop_gracefully()?;
+    Ok("24-bit RGB gradient, colored curly/dashed underlines, and BCE fill verified".into())
+}
+
+fn check_wide_cjk_and_spacer_head(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("cjk")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+    let mut client =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+
+    // Odd-column width (11 cols): 9 ASCII chars + wide char triggers SpacerHead at col 10 + wrap!
+    let (tref, mut grid) = client.create_driver_terminal(11, 8, &ws.root)?;
+    let mut ref_vt = ReferenceVt::new(11, 8)?;
+    ref_vt.feed(b"READY\r\n");
+
+    let payload = "\x1b[2J\x1b[H漢字A\r\n0123456789漢X\r\nCJK_OK".as_bytes();
+    run_differential_phase(
+        &mut client,
+        tref,
+        &mut grid,
+        &mut ref_vt,
+        &ws,
+        "cjk.bin",
+        payload,
+        "CJK_OK",
+    )?;
+
+    let r0 = &grid.rows_data[0];
+    if r0.cells[0].content != CellContent::Char('漢')
+        || r0.cells[0].width != CellWidth::Wide
+        || r0.cells[1].width != CellWidth::SpacerTail
+        || r0.cells[4].content != CellContent::Char('A')
+    {
+        return Err(format!("row 0 CJK layout mismatch: {:?}", r0.cells));
+    }
+
+    let r1 = &grid.rows_data[1];
+    let r2 = &grid.rows_data[2];
+    if !r1.flags.is_wrapped()
+        || r1.cells[10].width != CellWidth::SpacerHead
+        || r2.cells[0].content != CellContent::Char('漢')
+        || r2.cells[0].width != CellWidth::Wide
+        || r2.cells[1].width != CellWidth::SpacerTail
+        || r2.cells[2].content != CellContent::Char('X')
+    {
+        return Err(format!(
+            "SpacerHead wrap mismatch: r1.flags={:?} r1[10]={:?} r2[0..3]={:?}",
+            r1.flags,
+            r1.cells[10],
+            &r2.cells[0..3]
+        ));
+    }
+
+    client.close_terminal(tref)?;
+    daemon.stop_gracefully()?;
+    Ok("Wide CJK, SpacerTail, and end-of-row SpacerHead soft-wrap verified".into())
+}
+
+fn check_emoji_and_grapheme_clusters(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("emoji")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+    let mut client =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+
+    let (tref, mut grid) = client.create_driver_terminal(40, 8, &ws.root)?;
+    let mut ref_vt = ReferenceVt::new(40, 8)?;
+    ref_vt.feed(b"READY\r\n");
+
+    let payload = concat!(
+        "\x1b[2J\x1b[H",
+        "e\u{0301}|",
+        "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}|",
+        "\u{1F1FA}\u{1F1F8}|",
+        "\u{1F44D}\u{1F3FD}|",
+        "\r\nEMOJI_OK"
+    )
+    .as_bytes();
+
+    run_differential_phase(
+        &mut client,
+        tref,
+        &mut grid,
+        &mut ref_vt,
+        &ws,
+        "emoji.bin",
+        payload,
+        "EMOJI_OK",
+    )?;
+
+    let r0 = &grid.rows_data[0];
+    if r0.cells[0].content != CellContent::Grapheme("e\u{0301}".into())
+        || r0.cells[2].content
+            != CellContent::Grapheme("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}".into())
+        || r0.cells[2].width != CellWidth::Wide
+        || r0.cells[4].content != CellContent::Char('|')
+    {
+        return Err(format!(
+            "grapheme cluster cells mismatch: {:?}",
+            &r0.cells[0..12]
+        ));
+    }
+
+    client.close_terminal(tref)?;
+    daemon.stop_gracefully()?;
+    Ok("combining diacritics, ZWJ family, flag, and skin-tone graphemes verified".into())
+}
+
+fn check_erase_operations(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("erase")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+    let mut client =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+
+    let (tref, mut grid) = client.create_driver_terminal(30, 8, &ws.root)?;
+    let mut ref_vt = ReferenceVt::new(30, 8)?;
+    ref_vt.feed(b"READY\r\n");
+
+    // Fill 6 rows with X, then test EL (0K, 1K, 2K), ECH (nX), ED (0J)
+    let mut fill = String::from("\x1b[2J\x1b[H");
+    for y in 0..6 {
+        fill.push_str(&format!("ROW{y}_ABCDEFGHIJKLMNOPQRSTUV"));
+        if y < 5 {
+            fill.push_str("\r\n");
+        }
+    }
+    fill.push_str("\x1b[8;1HFILL_OK");
+    run_differential_phase(
+        &mut client,
+        tref,
+        &mut grid,
+        &mut ref_vt,
+        &ws,
+        "e1.bin",
+        fill.as_bytes(),
+        "FILL_OK",
+    )?;
+
+    let erases = concat!(
+        "\x1b[1;6H\x1b[0K",  // row 0: erase from col 5 to EOL
+        "\x1b[2;6H\x1b[1K",  // row 1: erase from SOL to col 5
+        "\x1b[3;1H\x1b[2K",  // row 2: erase entire line
+        "\x1b[4;5H\x1b[4X",  // row 3: ECH 4 chars at col 4
+        "\x1b[5;10H\x1b[0J", // erase from row 4 col 9 to end of screen
+        "\x1b[8;1HERASE_OK"
+    )
+    .as_bytes();
+
+    run_differential_phase(
+        &mut client,
+        tref,
+        &mut grid,
+        &mut ref_vt,
+        &ws,
+        "e2.bin",
+        erases,
+        "ERASE_OK",
+    )?;
+
+    client.close_terminal(tref)?;
+    daemon.stop_gracefully()?;
+    Ok("EL (0K/1K/2K), ECH (nX), and ED (0J/2J) differential match verified".into())
+}
+
+fn check_scroll_and_scroll_regions(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("scroll")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+    let mut client =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+
+    let (tref, mut grid) = client.create_driver_terminal(40, 10, &ws.root)?;
+    let mut ref_vt = ReferenceVt::new(40, 10)?;
+    ref_vt.feed(b"READY\r\n");
+
+    // 1. Scroll 30 lines through a 10-row viewport -> populates scrollback
+    let mut scroll_buf = String::from("\x1b[2J\x1b[H");
+    for i in 0..30 {
+        scroll_buf.push_str(&format!("SCROLL_LINE_{i:02}\r\n"));
+    }
+    scroll_buf.push_str("SB_DONE");
+    run_differential_phase(
+        &mut client,
+        tref,
+        &mut grid,
+        &mut ref_vt,
+        &ws,
+        "s1.bin",
+        scroll_buf.as_bytes(),
+        "SB_DONE",
+    )?;
+    if grid.scrollback_lines < 20 {
+        return Err(format!(
+            "expected scrollback_lines >= 20, got {}",
+            grid.scrollback_lines
+        ));
+    }
+
+    // 2. DECSTBM scroll region (rows 3..=7), keeping header (rows 1..=2) and footer (rows 8..=10) pinned
+    let region_payload = concat!(
+        "\x1b[2J\x1b[H",
+        "HEADER_0\r\nHEADER_1\r\n",
+        "BODY_0\r\nBODY_1\r\nBODY_2\r\nBODY_3\r\nBODY_4\r\n",
+        "FOOTER_0\r\nFOOTER_1\r\nFOOTER_2",
+        "\x1b[3;7r", // set scroll region rows 3..=7 (1-based)
+        "\x1b[7;1H", // cursor at bottom of region
+        "\r\nNEW_A\r\nNEW_B",
+        "\x1b[r", // reset scroll region
+        "\x1b[10;20HREG_OK"
+    )
+    .as_bytes();
+
+    run_differential_phase(
+        &mut client,
+        tref,
+        &mut grid,
+        &mut ref_vt,
+        &ws,
+        "s2.bin",
+        region_payload,
+        "REG_OK",
+    )?;
+
+    if grid.row_text_trimmed(0) != "HEADER_0" || grid.row_text_trimmed(7) != "FOOTER_0" {
+        return Err("DECSTBM scroll region failed to preserve header/footer rows".into());
+    }
+
+    client.close_terminal(tref)?;
+    daemon.stop_gracefully()?;
+    Ok(format!(
+        "viewport scroll (scrollback_lines={}) and DECSTBM scroll region verified",
+        grid.scrollback_lines
+    ))
+}
+
+fn check_soft_wrap_and_resize_reflow(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("wrap_resize")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+    let mut client =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+
+    let (tref, mut grid) = client.create_driver_terminal(20, 8, &ws.root)?;
+    let mut ref_vt = ReferenceVt::new(20, 8)?;
+    ref_vt.feed(b"READY\r\n");
+
+    let wrap_payload = b"\x1b[2J\x1b[H0123456789abcdefghij0123456789\r\nHARD_LINE\r\nWRAP_OK";
+    run_differential_phase(
+        &mut client,
+        tref,
+        &mut grid,
+        &mut ref_vt,
+        &ws,
+        "w1.bin",
+        wrap_payload,
+        "WRAP_OK",
+    )?;
+    if !grid.rows_data[0].flags.is_wrapped() || grid.rows_data[1].flags.is_wrapped() {
+        return Err(format!(
+            "unexpected wrap flags: r0={:?} r1={:?}",
+            grid.rows_data[0].flags, grid.rows_data[1].flags
+        ));
+    }
+
+    // Resize 20x8 -> 40x10 -> verify atomic snapshot + reflow + differential match!
+    let snaps_before = grid.snapshots_received;
+    client.rpc(
+        &Message::Resize {
+            terminal_ref: tref,
+            cols: 40,
+            rows: 10,
+            cell_width_px: 0,
+            cell_height_px: 0,
+        },
+        Some(&mut grid),
+    )?;
+    ref_vt.resize(40, 10)?;
+    let expected = ref_vt.snapshot()?;
+
+    client.wait_grid(&mut grid, Duration::from_secs(4), |g| {
+        g.cols == 40 && g.rows == 10 && g.snapshots_received > snaps_before
+    })?;
+    assert_grids_equal("after_resize_40x10", &grid, &expected)?;
+    if grid.row_text_trimmed(0) != "0123456789abcdefghij0123456789" {
+        return Err(format!(
+            "wrapped line did not reflow on widen: {:?}",
+            grid.row_text_trimmed(0)
+        ));
+    }
+
+    // Also verify child PTY actually receives TIOCSWINSZ / SIGWINCH by checking `stty size`.
+    // Use `sleep 5 & wait` so POSIX /bin/sh (dash on Linux, bash/zsh on macOS) runs the WINCH trap
+    // immediately instead of deferring it until `sleep` exits.
+    let stty_out = ws.path("stty_size.txt");
+    let stty_cmd = format!(
+        "trap 'stty size > {}; exit 0' WINCH; stty size > {}.init; sleep 5 & wait",
+        stty_out.display(),
+        stty_out.display()
+    );
+    let resp = client.rpc(
+        &Message::TerminalCreate {
+            cols: 50,
+            rows: 15,
+            argv: vec!["/bin/sh".into(), "-c".into(), stty_cmd],
+            cwd: Some(ws.root.to_string_lossy().into_owned()),
+            env: Vec::new(),
+        },
+        None,
+    )?;
+    let tref2 = match resp {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected create response, got {other:?}")),
+    };
+    // Wait for initial stty size file
+    let init_path = PathBuf::from(format!("{}.init", stty_out.display()));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !init_path.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    client.rpc(
+        &Message::Resize {
+            terminal_ref: tref2,
+            cols: 91,
+            rows: 27,
+            cell_width_px: 0,
+            cell_height_px: 0,
+        },
+        None,
+    )?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut observed = String::new();
+    while Instant::now() < deadline {
+        if let Ok(s) = fs::read_to_string(&stty_out) {
+            if !s.trim().is_empty() {
+                observed = s.trim().to_owned();
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if observed != "27 91" {
+        return Err(format!(
+            "child PTY did not observe SIGWINCH / TIOCSWINSZ 27 91 (got `{observed}`)"
+        ));
+    }
+
+    client.close_terminal(tref)?;
+    client.close_terminal(tref2)?;
+    daemon.stop_gracefully()?;
+    Ok("soft-wrap, widen reflow, atomic resize snapshot, and child SIGWINCH verified".into())
+}
+
+fn check_fragmented_frames_and_interleaving(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("frag")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+
+    // Negotiate minimum frame ceiling (16 KiB) to force multi-frame fragmentation on a 240x60 RGB grid!
+    let mut raw_stream = connect_unix_stream(&sock).map_err(|e| e.to_string())?;
+    raw_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    raw_stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+
+    let max_frame = MIN_FRAME_PAYLOAD_LEN;
+    let hello = Message::Hello {
+        client_min_version: PROTOCOL_VERSION_V1,
+        client_max_version: PROTOCOL_VERSION_V1,
+        capabilities: Capabilities::ALL_V1,
+        max_frame_payload_len: max_frame,
+        client_name: "hexomux-oracle-frag".into(),
+    };
+    for f in hello
+        .to_frames(1, max_frame, 1)
+        .map_err(|e| e.to_string())?
+    {
+        write_frame(&mut raw_stream, &f, max_frame).map_err(|e| e.to_string())?;
+    }
+
+    let mut reassembler = FragmentReassembler::new();
+    let recv_msg = |stream: &mut UnixStream,
+                    reasm: &mut FragmentReassembler,
+                    frag_frames: &mut u64|
+     -> Result<(u32, Message), String> {
+        loop {
+            let frame = read_frame(stream, max_frame).map_err(|e| e.to_string())?;
+            if frame.header.flags.is_fragmented() {
+                *frag_frames += 1;
+            }
+            if let Some(r) = reasm.push(frame).map_err(|e| e.to_string())? {
+                return Message::from_reassembled(&r).map_err(|e| e.to_string());
+            }
+        }
+    };
+
+    let mut frag_frames_seen = 0u64;
+    let (_, welcome) = recv_msg(&mut raw_stream, &mut reassembler, &mut frag_frames_seen)?;
+    match welcome {
+        Message::Welcome {
+            max_frame_payload_len,
+            ..
+        } if max_frame_payload_len == max_frame => {}
+        other => return Err(format!("unexpected WELCOME for frag check: {other:?}")),
+    }
+
+    // Build a 240x60 grid with unique RGB styles per cell so the snapshot exceeds 16 KiB by >5x!
+    let mut payload = String::from("\x1b[2J\x1b[H");
+    for y in 0..60u16 {
+        for x in 0..240u16 {
+            let r = ((x * 3 + y * 5) % 256) as u8;
+            let g = ((x * 7 + y * 11) % 256) as u8;
+            let b = ((x * 13 + y * 17) % 256) as u8;
+            let ch = (b'A' + ((x + y) % 26) as u8) as char;
+            payload.push_str(&format!("\x1b[38;2;{r};{g};{b}m{ch}"));
+        }
+        if y < 59 {
+            payload.push_str("\r\n");
+        }
+    }
+    payload.push_str("\x1b[0m\x1b[60;230HFRAG_END");
+    let pfile = ws.write_bytes("big_rgb.bin", payload.as_bytes())?;
+
+    let script = format!(
+        "stty -opost -echo 2>/dev/null; cat '{}'; sleep 5",
+        pfile.display()
+    );
+    let create_req = Message::TerminalCreate {
+        cols: 240,
+        rows: 60,
+        argv: vec!["/bin/sh".into(), "-c".into(), script],
+        cwd: Some(ws.root.to_string_lossy().into_owned()),
+        env: Vec::new(),
+    };
+    for f in create_req
+        .to_frames(2, max_frame, 2)
+        .map_err(|e| e.to_string())?
+    {
+        write_frame(&mut raw_stream, &f, max_frame).map_err(|e| e.to_string())?;
+    }
+    let tref = loop {
+        let (rid, msg) = recv_msg(&mut raw_stream, &mut reassembler, &mut frag_frames_seen)?;
+        if rid == 2 {
+            match msg {
+                Message::TerminalCreateResponse { info } => break info.terminal_ref,
+                other => return Err(format!("expected create resp, got {other:?}")),
+            }
+        }
+    };
+
+    // Wait briefly so the 240x60 RGB screen is fully rendered in the daemon before subscribing
+    let mut ref_vt = ReferenceVt::new(240, 60)?;
+    ref_vt.feed(payload.as_bytes());
+    let expected = ref_vt.snapshot()?;
+
+    // Subscribe and keep requesting RESYNC until FRAG_END is on screen so we observe a full fragmented snapshot!
+    let sub_req = Message::Subscribe {
+        terminal_id: tref.terminal_id,
+        incarnation: Some(tref.incarnation),
+        priority: SubscriptionPriority::High,
+        max_fps: 60,
+        flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+    };
+    for f in sub_req
+        .to_frames(3, max_frame, 3)
+        .map_err(|e| e.to_string())?
+    {
+        write_frame(&mut raw_stream, &f, max_frame).map_err(|e| e.to_string())?;
+    }
+
+    let mut grid = WireGrid::default();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !grid.contains_text("FRAG_END") {
+        let (_, msg) = recv_msg(&mut raw_stream, &mut reassembler, &mut frag_frames_seen)?;
+        grid.apply(&msg)?;
+    }
+    if !grid.contains_text("FRAG_END") {
+        return Err("timed out waiting for 240x60 RGB frame".into());
+    }
+
+    // Trigger an explicit RESYNC + concurrent PING to force a full >16KiB fragmented GRID_SNAPSHOT!
+    frag_frames_seen = 0;
+    let resync = Message::Resync {
+        terminal_ref: tref,
+        last_seen_seq: 0,
+    };
+    for f in resync
+        .to_frames(4, max_frame, 4)
+        .map_err(|e| e.to_string())?
+    {
+        write_frame(&mut raw_stream, &f, max_frame).map_err(|e| e.to_string())?;
+    }
+    let ping = Message::Ping {
+        nonce: 0xDEAD_BEEF,
+        timestamp_us: 42,
+    };
+    for f in ping.to_frames(5, max_frame, 5).map_err(|e| e.to_string())? {
+        write_frame(&mut raw_stream, &f, max_frame).map_err(|e| e.to_string())?;
+    }
+
+    let mut got_resync_snap = false;
+    let mut got_pong = false;
+    let mut saw_first_and_last = (false, false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && (!got_resync_snap || !got_pong) {
+        let frame = read_frame(&mut raw_stream, max_frame).map_err(|e| e.to_string())?;
+        if frame.header.flags.is_fragmented() {
+            frag_frames_seen += 1;
+            if (frame.header.flags.0 & FrameFlags::FRAGMENT_FIRST) != 0 {
+                saw_first_and_last.0 = true;
+            }
+            if (frame.header.flags.0 & FrameFlags::FRAGMENT_LAST) != 0 {
+                saw_first_and_last.1 = true;
+            }
+        }
+        if let Some(r) = reassembler.push(frame).map_err(|e| e.to_string())? {
+            let (rid, msg) = Message::from_reassembled(&r).map_err(|e| e.to_string())?;
+            match msg {
+                Message::GridSnapshot { .. } => {
+                    grid.apply(&msg)?;
+                    got_resync_snap = true;
+                }
+                Message::Pong {
+                    nonce: 0xDEAD_BEEF, ..
+                } if rid == 5 => {
+                    got_pong = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !got_resync_snap || !got_pong || frag_frames_seen < 2 || saw_first_and_last != (true, true) {
+        return Err(format!(
+            "fragmentation check failed: snap={got_resync_snap} pong={got_pong} frag_frames={frag_frames_seen} first_last={saw_first_and_last:?}"
+        ));
+    }
+    assert_grids_equal("fragmented_240x60_rgb", &grid, &expected)?;
+
+    // Cleanly close terminal
+    let close = Message::TerminalClose {
+        terminal_ref: tref,
+        force: true,
+    };
+    for f in close
+        .to_frames(6, max_frame, 6)
+        .map_err(|e| e.to_string())?
+    {
+        write_frame(&mut raw_stream, &f, max_frame).map_err(|e| e.to_string())?;
+    }
+    daemon.stop_gracefully()?;
+    Ok(format!(
+        "240x60 RGB snapshot fragmented into {frag_frames_seen} wire frames (<={max_frame}B) + concurrent PONG + exact cell match"
+    ))
+}
+
+fn check_multi_subscriber_grid_streaming(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("multisub")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+
+    let mut sub1 = OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let mut sub2 = OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+
+    let (tref, mut grid1) = sub1.create_driver_terminal(48, 12, &ws.root)?;
+    let mut grid2 = WireGrid::default();
+    sub2.rpc(
+        &Message::Subscribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            priority: SubscriptionPriority::Low,
+            max_fps: 20,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        Some(&mut grid2),
+    )?;
+    sub2.wait_grid(&mut grid2, Duration::from_secs(3), |g| {
+        g.contains_text("READY")
+    })?;
+
+    let mut ref_vt = ReferenceVt::new(48, 12)?;
+    ref_vt.feed(b"READY\r\n");
+
+    // Emit 3 rapid bursts across different rows; both subscribers (High/120fps & Low/20fps)
+    // must converge to the exact same final reference grid without sequence gaps!
+    let p1 = b"\x1b[2J\x1b[H\x1b[38;2;250;100;50mBURST_1\x1b[0m\r\n";
+    let p2 = b"BURST_2 \x1b[1mBOLD\x1b[0m\r\n";
+    let p3 = b"BURST_3_FINAL";
+    sub1.feed_driver_phase(tref, &mut grid1, &ws, "m1.bin", p1)?;
+    sub1.feed_driver_phase(tref, &mut grid1, &ws, "m2.bin", p2)?;
+    sub1.feed_driver_phase(tref, &mut grid1, &ws, "m3.bin", p3)?;
+    ref_vt.feed(p1);
+    ref_vt.feed(p2);
+    ref_vt.feed(p3);
+    let expected = ref_vt.snapshot()?;
+
+    sub1.wait_grid(&mut grid1, Duration::from_secs(4), |g| {
+        g.contains_text("BURST_3_FINAL")
+    })?;
+    sub2.wait_grid(&mut grid2, Duration::from_secs(4), |g| {
+        g.contains_text("BURST_3_FINAL")
+    })?;
+
+    assert_grids_equal("multi_sub_high", &grid1, &expected)?;
+    assert_grids_equal("multi_sub_low_coalesced", &grid2, &expected)?;
+
+    sub1.close_terminal(tref)?;
+    daemon.stop_gracefully()?;
+    Ok(format!(
+        "2 independent subscribers converged identically (high updates={}, low updates={})",
+        grid1.updates_received, grid2.updates_received
+    ))
+}
+
+fn check_reconnect_resync_and_disconnect_survival(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("reconnect")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+
+    // Client A creates a live interactive terminal and subscribes
+    let mut client_a =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let resp = client_a.rpc(
+        &Message::TerminalCreate {
+            cols: 60,
+            rows: 12,
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "stty -echo 2>/dev/null; printf 'BOOT_A\\n'; while IFS= read -r line; do printf 'ECHO:%s\\n' \"$line\"; [ \"$line\" = \"EXIT\" ] && break; done".into(),
+            ],
+            cwd: Some(ws.root.to_string_lossy().into_owned()),
+            env: Vec::new(),
+        },
+        None,
+    )?;
+    let tref = match resp {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected create resp, got {other:?}")),
+    };
+
+    let mut grid_a = WireGrid::default();
+    client_a.rpc(
+        &Message::Subscribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        Some(&mut grid_a),
+    )?;
+    client_a.wait_grid(&mut grid_a, Duration::from_secs(4), |g| {
+        g.contains_text("BOOT_A")
+    })?;
+
+    // Test explicit RESYNC on Client A
+    let snaps_before = grid_a.snapshots_received;
+    client_a.rpc(
+        &Message::Resync {
+            terminal_ref: tref,
+            last_seen_seq: grid_a.frame_seq,
+        },
+        Some(&mut grid_a),
+    )?;
+    client_a.wait_grid(&mut grid_a, Duration::from_secs(3), |g| {
+        g.snapshots_received > snaps_before && g.contains_text("BOOT_A")
+    })?;
+
+    // Abruptly disconnect Client A (drop socket without UNSUBSCRIBE or CLOSE!)
+    drop(client_a);
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Client B connects fresh -> terminal MUST still be Running and responsive!
+    let mut client_b =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let list_resp = client_b.rpc(&Message::TerminalList, None)?;
+    let found = match list_resp {
+        Message::TerminalListResponse { terminals } => {
+            terminals.into_iter().find(|t| t.terminal_ref == tref)
+        }
+        other => return Err(format!("expected list resp, got {other:?}")),
+    };
+    let Some(info) = found else {
+        return Err("terminal vanished after client disconnect!".into());
+    };
+    if info.state != TerminalState::Running {
+        return Err(format!(
+            "terminal did not stay Running after client disconnect: {:?}",
+            info.state
+        ));
+    }
+
+    let mut grid_b = WireGrid::default();
+    client_b.rpc(
+        &Message::Subscribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        Some(&mut grid_b),
+    )?;
+    client_b.wait_grid(&mut grid_b, Duration::from_secs(3), |g| {
+        g.contains_text("BOOT_A")
+    })?;
+
+    client_b.rpc(
+        &Message::InputText {
+            terminal_ref: tref,
+            text: "ALIVE_AFTER_DISCONNECT\n".into(),
+        },
+        Some(&mut grid_b),
+    )?;
+    client_b.wait_grid(&mut grid_b, Duration::from_secs(3), |g| {
+        g.contains_text("ECHO:ALIVE_AFTER_DISCONNECT")
+    })?;
+
+    client_b.close_terminal(tref)?;
+    daemon.stop_gracefully()?;
+    Ok("RESYNC, abrupt client disconnect survival, and fresh reconnect verified".into())
+}
+
+fn check_daemon_restart_manifest_restorable(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("restart")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest_path = ws.path("manifest.json");
+    let work_dir = ws.path("work_cwd");
+    fs::create_dir_all(&work_dir).map_err(|e| e.to_string())?;
+    let marker = ws.path("launched.marker");
+
+    let cmd_script = format!(
+        "pwd > '{}'; printf 'LAUNCHED_IN_%s\\n' \"$(pwd)\"; sleep 30",
+        marker.display()
+    );
+
+    // 1. Start daemon #1 and create 2 terminals with labels and custom cwd
+    let mut daemon1 = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest_path)?;
+    let mut client1 =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+
+    let create1 = client1.rpc(
+        &Message::TerminalCreate {
+            cols: 96,
+            rows: 32,
+            argv: vec!["/bin/sh".into(), "-c".into(), cmd_script],
+            cwd: Some(work_dir.to_string_lossy().into_owned()),
+            env: vec![
+                ("HEXOMUX_LABEL_role".into(), "builder".into()),
+                ("CUSTOM_FLAG".into(), "yes".into()),
+            ],
+        },
+        None,
+    )?;
+    let tref1 = match create1 {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected create1 resp, got {other:?}")),
+    };
+
+    // Wait for initial launch marker so we know the command actually ran once
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !marker.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !marker.exists() {
+        return Err("initial terminal command did not create marker file".into());
+    }
+
+    // Verify plain-JSON manifest on disk has exact descriptor fields and zero UI concepts
+    let raw_json = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("manifest not written to {}: {e}", manifest_path.display()))?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw_json).map_err(|e| format!("invalid manifest JSON: {e}"))?;
+    let terms = parsed["terminals"]
+        .as_array()
+        .ok_or_else(|| "manifest.terminals is not an array".to_string())?;
+    if terms.len() != 1
+        || terms[0]["terminal_id"].as_u64() != Some(tref1.terminal_id.0)
+        || terms[0]["cols"].as_u64() != Some(96)
+        || terms[0]["rows"].as_u64() != Some(32)
+        || terms[0]["labels"]["role"].as_str() != Some("builder")
+    {
+        return Err(format!("unexpected manifest contents: {raw_json}"));
+    }
+
+    // 2. Gracefully stop daemon #1, remove marker file, and start daemon #2 on the same manifest!
+    drop(client1);
+    daemon1.stop_gracefully()?;
+    let _ = fs::remove_file(&marker);
+
+    let mut daemon2 = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest_path)?;
+    // Give 300ms to prove daemon #2 NEVER silently launches saved commands on boot!
+    std::thread::sleep(Duration::from_millis(300));
+    if marker.exists() {
+        return Err("VIOLATION: daemon silently launched a saved terminal command on boot!".into());
+    }
+
+    let mut client2 =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let list2 = client2.rpc(&Message::TerminalList, None)?;
+    let restored = match list2 {
+        Message::TerminalListResponse { terminals } => terminals,
+        other => return Err(format!("expected list2 resp, got {other:?}")),
+    };
+    if restored.len() != 1 {
+        return Err(format!(
+            "expected 1 restored terminal, got {}",
+            restored.len()
+        ));
+    }
+    let r0 = &restored[0];
+    if r0.terminal_ref != tref1
+        || r0.cols != 96
+        || r0.rows != 32
+        || r0.state
+            != (TerminalState::Exited {
+                exit_code: None,
+                signal: None,
+            })
+    {
+        return Err(format!(
+            "restored terminal descriptor mismatch (must be Exited/restorable): {r0:?}"
+        ));
+    }
+
+    // 3. Explicitly respawn with EMPTY argv/cwd/env -> must restore saved descriptor!
+    let respawn_resp = client2.rpc(
+        &Message::TerminalRespawn {
+            terminal_ref: tref1,
+            argv: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+        },
+        None,
+    )?;
+    let new_info = match respawn_resp {
+        Message::TerminalRespawnResponse { info } => info,
+        other => return Err(format!("expected respawn resp, got {other:?}")),
+    };
+    if new_info.terminal_ref.terminal_id != tref1.terminal_id
+        || new_info.terminal_ref.incarnation.0 != tref1.incarnation.0 + 1
+        || new_info.state != TerminalState::Running
+    {
+        return Err(format!("unexpected respawn info: {new_info:?}"));
+    }
+
+    // Marker MUST now be created with the saved cwd!
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !marker.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let recorded_cwd = fs::read_to_string(&marker)
+        .map_err(|_| "respawned terminal did not execute saved command".to_string())?;
+    let canon_expected = fs::canonicalize(&work_dir).unwrap_or_else(|_| work_dir.clone());
+    let canon_actual = fs::canonicalize(recorded_cwd.trim())
+        .unwrap_or_else(|_| PathBuf::from(recorded_cwd.trim()));
+    if canon_actual != canon_expected {
+        return Err(format!(
+            "respawned cwd mismatch: got {:?}, expected {:?}",
+            canon_actual, canon_expected
+        ));
+    }
+
+    // Stale incarnation must be rejected cleanly
+    let stale_err = client2.rpc_expect_error(&Message::TerminalSignal {
+        terminal_ref: tref1, // old incarnation 1!
+        signal: SignalKind::SigTerm,
+    })?;
+    if stale_err != ErrorCode::IncarnationMismatch {
+        return Err(format!(
+            "expected IncarnationMismatch on stale ref, got {stale_err:?}"
+        ));
+    }
+
+    client2.close_terminal(new_info.terminal_ref)?;
+    daemon2.stop_gracefully()?;
+    Ok("plain-JSON manifest reload as exited/restorable, zero boot auto-launch, explicit respawn verified".into())
+}
+
+fn check_cli_lifecycle_and_clean_teardown(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("cli")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest_path = ws.path("manifest.json");
+    let pid_file = ws.path("child.pid");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest_path)?;
+
+    let run_cli = |args: &[&str]| -> Result<String, String> {
+        let out = Command::new(&cfg.cli_bin)
+            .arg("--socket")
+            .arg(&sock)
+            .args(args)
+            .output()
+            .map_err(|e| format!("failed to run hexomux {:?}: {e}", args))?;
+        if !out.status.success() {
+            return Err(format!(
+                "hexomux {:?} failed ({}): {}",
+                args,
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+
+    // 1. ping
+    let pong = run_cli(&["ping"])?;
+    if !pong.contains("pong server=hexomuxd") {
+        return Err(format!("unexpected ping output: {pong}"));
+    }
+
+    // 2. create
+    let create_script = format!("echo $$ > '{}'; exec sleep 60", pid_file.display());
+    let created_json = run_cli(&[
+        "create",
+        "--cols",
+        "80",
+        "--rows",
+        "24",
+        "--label",
+        "suite=oracle",
+        "--json",
+        "--",
+        "/bin/sh",
+        "-c",
+        &create_script,
+    ])?;
+    let created: serde_json::Value =
+        serde_json::from_str(&created_json).map_err(|e| e.to_string())?;
+    let tid = created["terminal_id"]
+        .as_u64()
+        .ok_or_else(|| format!("missing terminal_id in {created_json}"))?;
+    let tid_str = tid.to_string();
+
+    // Wait for child PID file so we can verify zero-leak teardown at the end!
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut child_pid_raw = 0i32;
+    while Instant::now() < deadline {
+        if let Ok(s) = fs::read_to_string(&pid_file) {
+            if let Ok(p) = s.trim().parse::<i32>() {
+                child_pid_raw = p;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if child_pid_raw <= 0 {
+        return Err("CLI-created child did not record its PID".into());
+    }
+
+    // 3. list
+    let list_out = run_cli(&["list", "--json"])?;
+    let listed: serde_json::Value = serde_json::from_str(&list_out).map_err(|e| e.to_string())?;
+    if listed.as_array().map(Vec::len) != Some(1) {
+        return Err(format!("expected 1 terminal in list, got {list_out}"));
+    }
+
+    // 4. attach (background headless) + detach -> terminal must stay alive!
+    let mut attach_child = Command::new(&cfg.cli_bin)
+        .arg("--socket")
+        .arg(&sock)
+        .args(["attach", &tid_str])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to spawn hexomux attach: {e}"))?;
+
+    // Wait for attach pidfile registration
+    let attach_dir = sock.parent().unwrap_or(&ws.root).join("attached");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if fs::read_dir(&attach_dir)
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let detach_out = run_cli(&["detach", &tid_str])?;
+    if !detach_out.contains("state=running") {
+        return Err(format!("unexpected detach output: {detach_out}"));
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut attach_exited = false;
+    while Instant::now() < deadline {
+        if matches!(attach_child.try_wait(), Ok(Some(_))) {
+            attach_exited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !attach_exited {
+        let _ = attach_child.kill();
+        let _ = attach_child.wait();
+        return Err("hexomux attach did not exit cleanly upon hexomux detach".into());
+    }
+
+    // 5. signal TERM + wait
+    run_cli(&["signal", &tid_str, "TERM"])?;
+    let wait_out = run_cli(&["wait", &tid_str, "--timeout-ms", "4000", "--json"])?;
+    let waited: serde_json::Value = serde_json::from_str(&wait_out).map_err(|e| e.to_string())?;
+    if waited["status"].as_str() != Some("exited") {
+        return Err(format!("expected exited after SIGTERM, got {wait_out}"));
+    }
+
+    // 6. respawn with quick command + wait for exit code 42
+    let respawn_out = run_cli(&[
+        "respawn", &tid_str, "--json", "--", "/bin/sh", "-c", "exit 42",
+    ])?;
+    let respawned: serde_json::Value =
+        serde_json::from_str(&respawn_out).map_err(|e| e.to_string())?;
+    if respawned["incarnation"].as_u64() != Some(2) {
+        return Err(format!(
+            "expected incarnation 2 on respawn, got {respawn_out}"
+        ));
+    }
+    let wait2_out = run_cli(&["wait", &tid_str, "--timeout-ms", "4000", "--json"])?;
+    let waited2: serde_json::Value = serde_json::from_str(&wait2_out).map_err(|e| e.to_string())?;
+    if waited2["status"].as_str() != Some("exited") || waited2["exit_code"].as_i64() != Some(42) {
+        return Err(format!("expected exit_code=42, got {wait2_out}"));
+    }
+
+    // 7. close -> removes terminal from registry & manifest
+    run_cli(&["close", &tid_str])?;
+    let list_after = run_cli(&["list", "--json"])?;
+    let after_arr: serde_json::Value =
+        serde_json::from_str(&list_after).map_err(|e| e.to_string())?;
+    if after_arr.as_array().map(Vec::len) != Some(0) {
+        return Err(format!(
+            "expected 0 terminals after close, got {list_after}"
+        ));
+    }
+
+    // 8. Clean teardown: stop daemon, verify socket unlinked & original child process gone!
+    daemon.stop_gracefully()?;
+    if sock.exists() {
+        return Err("Unix socket was not unlinked on graceful daemon shutdown".into());
+    }
+    if let Some(pid) = Pid::from_raw(child_pid_raw) {
+        if test_kill_process(pid).is_ok() {
+            return Err(format!(
+                "leaked child process {child_pid_raw} still alive after teardown!"
+            ));
+        }
+    }
+
+    let _ = TerminalId(tid);
+    Ok(
+        "CLI create/list/attach/detach/signal/wait/respawn/close + zero-leak teardown verified"
+            .into(),
+    )
+}
