@@ -1116,6 +1116,26 @@ pub fn verify_fixture_bytes(bytes: &[u8]) -> Result<(FixtureSummary, Vec<(u32, M
                 }
                 last_frame_seq.insert(*terminal_ref, (*frame_seq, *cols, *rows));
             }
+            Message::ScrollbackPage {
+                cols,
+                rows,
+                first_line_id,
+                earliest_line_id,
+                flags,
+                ..
+            } => {
+                for row in rows {
+                    validate_row_invariants(row, *cols)?;
+                }
+                if !rows.is_empty() && *first_line_id < *earliest_line_id {
+                    return Err(format!(
+                        "ScrollbackPage first_line_id {first_line_id} < earliest_line_id {earliest_line_id}"
+                    ));
+                }
+                if flags.is_alt_screen_active() && !rows.is_empty() {
+                    return Err("ScrollbackPage with ALT_SCREEN_ACTIVE must return 0 rows".into());
+                }
+            }
             Message::TerminalEvent {
                 terminal_ref,
                 event_seq,

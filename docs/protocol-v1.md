@@ -245,8 +245,12 @@ Rules:
 
 | Opcode | Name | Dir | Payload Fields |
 | --- | --- | --- | --- |
-| `0x0501` | `SCROLLBACK_GET` | C→S | `terminal_ref: TerminalRef`, `offset_from_bottom: u32`, `limit: u16 (1..=512)` |
-| `0x0502` | `SCROLLBACK_PAGE` | S→C | `terminal_ref: TerminalRef`, `total_lines: u32`, `offset_from_bottom: u32`, `cols: u16`, `row_count: u16`, `rows: [GridRow; row_count]` |
+| `0x0501` | `SCROLLBACK_GET` | C→S | `terminal_ref: TerminalRef`, `anchor: ScrollbackAnchor`, `limit: u16 (1..=512)` |
+| `0x0502` | `SCROLLBACK_PAGE` | S→C | `terminal_ref: TerminalRef`, `total_lines: u32`, `offset_from_bottom: u32`, `history_epoch: u64 (>=1)`, `earliest_line_id: u64 (>=1)`, `first_line_id: u64 (0 if empty else >=1)`, `truncated_lines: u64`, `flags: ScrollbackPageFlags (u16)`, `cols: u16`, `row_count: u16`, `rows: [GridRow; row_count]` |
+
+- **`ScrollbackAnchor`:** `0 + u32` (`OffsetFromBottom(offset)`), `1 + u64 (>=1)` (`BeforeLineId(line_id)` — rows strictly older than `line_id`), `2 + u64 (>=1)` (`FromLineId(line_id)` — rows starting at/after `line_id`).
+- **`ScrollbackPageFlags` (`u16` bitmask):** `0x0001` (`HAS_MORE_OLDER`), `0x0002` (`HISTORY_TRUNCATED`), `0x0004` (`ANCHOR_EVICTED`), `0x0008` (`ALT_SCREEN_ACTIVE`). Reserved bits MUST be `0`.
+- **On-Demand & Invariants:** Scrollback rows are NEVER transmitted on normal redraws (`GRID_SNAPSHOT`/`GRID_UPDATE` carry only the `scrollback_lines` count). Queries are scoped strictly to the live `(terminal_id, incarnation)`. Returned `rows[i]` has stable anchor `first_line_id + i` within `history_epoch` (which increments on resize reflow or history clear). While on the alternate screen, `SCROLLBACK_PAGE` returns `0` rows with `ALT_SCREEN_ACTIVE` set while preserving primary scrollback intact.
 
 ### 7.7 Capability-Gated Ordered Terminal Events & UI Inputs (`0x0601..=0x0603`)
 
@@ -256,13 +260,19 @@ Rules:
 | `0x0602` | `INPUT_MOUSE` | C→S | `CAP_EVENTS_MOUSE` | `terminal_ref`, `kind: u8`, `button: MouseButton`, `col: u16`, `row: u16`, `modifiers: u8` |
 | `0x0603` | `INPUT_FOCUS` | C→S | `CAP_EVENTS_FOCUS` | `terminal_ref`, `focused: bool` |
 
-`TerminalEvent` variants (ordered one-shot delivery via monotonic `event_seq`):
+`TerminalEvent` variants (ordered one-shot delivery via monotonic `event_seq` on a channel separate from coalesced visual updates):
 1. `Bell` (`tag = 1`, `CAP_EVENTS_BELL`)
 2. `ClipboardSet { target: u8 (0=Clipboard, 1=Primary, 2=Secondary), data: bytes_u32(<=256 KiB) }` (`tag = 2`, `CAP_EVENTS_CLIPBOARD`)
 3. `Progress { state: u8 (0=Hidden, 1=Normal, 2=Error, 3=Indeterminate, 4=Paused), percent: u8 (0..=100) }` (`tag = 3`, `CAP_EVENTS_PROGRESS`)
 4. `HyperlinkDefine { hyperlink_id: u32 (!=0), uri: str_u16(<=2048), id_param: Option<str_u16(<=256)> }` (`tag = 4`, `CAP_EVENTS_HYPERLINKS`)
 5. `FocusChanged { focused: bool }` (`tag = 5`, `CAP_EVENTS_FOCUS`)
 6. `MouseModeChanged { tracking: u8 (0=Off, 1=X10, 2=ButtonEvent, 3=AnyEvent), sgr_encoding: bool }` (`tag = 6`, `CAP_EVENTS_MOUSE`)
+
+**Ordered Event, Resync & Clean Downgrade Rules:**
+- One-shot terminal events are delivered only to subscribers with `SubscribeFlags::INCLUDE_EVENTS` and only for variants whose required capability bit was negotiated. Unnegotiated event variants are silently suppressed without protocol errors, preserving monotonic `event_seq` ordering.
+- `RESYNC` and fresh `SUBSCRIBE` connections **MUST NEVER** replay prior one-shot side effects (`Bell`, `ClipboardSet`, `Progress`, etc.).
+- Clients own clipboard consent and link opening; servers never mutate the host clipboard or launch URLs, and never answer OSC 52 read queries (`?`) with host clipboard data.
+- Clients that do not negotiate `CAP_EVENTS_HYPERLINKS` receive `hyperlink_id = 0` on all grid and scrollback cells; clients that do not negotiate `CAP_KITTY_KEYBOARD` receive legacy xterm key encoding and have `KITTY_KEYBOARD_ACTIVE` masked off. `INPUT_MOUSE` and `INPUT_FOCUS` enforce the same interactive ownership rules as `INPUT_*` (`ErrorCode::ReadOnly` for observers/non-owners) and produce zero PTY bytes when the application has not enabled the corresponding reporting mode.
 
 ---
 

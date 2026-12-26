@@ -1468,6 +1468,126 @@ impl TerminalEvent {
     }
 }
 
+/// Anchor positioning a `SCROLLBACK_GET` history query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollbackAnchor {
+    /// Offset in physical rows from the bottom of scrollback (`0` = most recent scrollback rows).
+    OffsetFromBottom(u32),
+    /// Return rows strictly older than this stable 1-based `line_id` (`line_id < anchor`).
+    BeforeLineId(u64),
+    /// Return rows starting at or after this stable 1-based `line_id` (`line_id >= anchor`).
+    FromLineId(u64),
+}
+
+impl ScrollbackAnchor {
+    pub(crate) fn encode(&self, w: &mut WireWriter) -> Result<(), ProtocolError> {
+        match *self {
+            Self::OffsetFromBottom(offset) => {
+                w.write_u8(0);
+                w.write_u32(offset);
+            }
+            Self::BeforeLineId(line_id) => {
+                if line_id == 0 {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "scrollback.before_line_id",
+                        detail: "line_id must be >= 1".into(),
+                    });
+                }
+                w.write_u8(1);
+                w.write_u64(line_id);
+            }
+            Self::FromLineId(line_id) => {
+                if line_id == 0 {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "scrollback.from_line_id",
+                        detail: "line_id must be >= 1".into(),
+                    });
+                }
+                w.write_u8(2);
+                w.write_u64(line_id);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode(r: &mut WireReader<'_>) -> Result<Self, ProtocolError> {
+        match r.read_u8()? {
+            0 => Ok(Self::OffsetFromBottom(r.read_u32()?)),
+            1 => {
+                let line_id = r.read_u64()?;
+                if line_id == 0 {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "scrollback.before_line_id",
+                        detail: "line_id must be >= 1".into(),
+                    });
+                }
+                Ok(Self::BeforeLineId(line_id))
+            }
+            2 => {
+                let line_id = r.read_u64()?;
+                if line_id == 0 {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "scrollback.from_line_id",
+                        detail: "line_id must be >= 1".into(),
+                    });
+                }
+                Ok(Self::FromLineId(line_id))
+            }
+            other => Err(ProtocolError::InvalidValue {
+                field: "scrollback.anchor",
+                detail: format!("unknown anchor tag {other}"),
+            }),
+        }
+    }
+}
+
+/// Explicit status & truncation metadata bitflags on `SCROLLBACK_PAGE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ScrollbackPageFlags(pub u16);
+
+impl ScrollbackPageFlags {
+    pub const NONE: Self = Self(0);
+    /// Additional retained scrollback rows exist older than `first_line_id`.
+    pub const HAS_MORE_OLDER: u16 = 0x0001;
+    /// Oldest scrollback history was pruned/truncated due to bounded history capacity.
+    pub const HISTORY_TRUNCATED: u16 = 0x0002;
+    /// The requested anchor referenced lines that were evicted/truncated from history.
+    pub const ANCHOR_EVICTED: u16 = 0x0004;
+    /// Alternate screen buffer is currently active (primary scrollback is hidden; 0 rows returned).
+    pub const ALT_SCREEN_ACTIVE: u16 = 0x0008;
+
+    const KNOWN_MASK: u16 = Self::HAS_MORE_OLDER
+        | Self::HISTORY_TRUNCATED
+        | Self::ANCHOR_EVICTED
+        | Self::ALT_SCREEN_ACTIVE;
+
+    pub const fn has_more_older(self) -> bool {
+        (self.0 & Self::HAS_MORE_OLDER) != 0
+    }
+
+    pub const fn is_history_truncated(self) -> bool {
+        (self.0 & Self::HISTORY_TRUNCATED) != 0
+    }
+
+    pub const fn is_anchor_evicted(self) -> bool {
+        (self.0 & Self::ANCHOR_EVICTED) != 0
+    }
+
+    pub const fn is_alt_screen_active(self) -> bool {
+        (self.0 & Self::ALT_SCREEN_ACTIVE) != 0
+    }
+
+    pub fn validate(self) -> Result<(), ProtocolError> {
+        if (self.0 & !Self::KNOWN_MASK) != 0 {
+            return Err(ProtocolError::InvalidValue {
+                field: "scrollback.flags",
+                detail: format!("unknown scrollback page flags 0x{:04x}", self.0),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Validate that grid dimensions are non-zero and within protocol limits.
 pub fn validate_grid_dims(cols: u16, rows: u16) -> Result<(), ProtocolError> {
     if cols == 0 || cols > MAX_GRID_COLS {

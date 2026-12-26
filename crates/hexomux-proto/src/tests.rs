@@ -259,15 +259,44 @@ fn round_trip_all_message_variants() {
         },
         Message::ScrollbackGet {
             terminal_ref: tref,
-            offset_from_bottom: 10,
+            anchor: ScrollbackAnchor::OffsetFromBottom(10),
             limit: 50,
+        },
+        Message::ScrollbackGet {
+            terminal_ref: tref,
+            anchor: ScrollbackAnchor::BeforeLineId(42),
+            limit: 25,
+        },
+        Message::ScrollbackGet {
+            terminal_ref: tref,
+            anchor: ScrollbackAnchor::FromLineId(1),
+            limit: 100,
         },
         Message::ScrollbackPage {
             terminal_ref: tref,
             total_lines: 500,
             offset_from_bottom: 10,
+            history_epoch: 3,
+            earliest_line_id: 101,
+            first_line_id: 489,
+            truncated_lines: 100,
+            flags: ScrollbackPageFlags(
+                ScrollbackPageFlags::HAS_MORE_OLDER | ScrollbackPageFlags::HISTORY_TRUNCATED,
+            ),
             cols: 16,
             rows: vec![sample_rich_row(16), GridRow::blank(16)],
+        },
+        Message::ScrollbackPage {
+            terminal_ref: tref,
+            total_lines: 0,
+            offset_from_bottom: 0,
+            history_epoch: 1,
+            earliest_line_id: 1,
+            first_line_id: 0,
+            truncated_lines: 0,
+            flags: ScrollbackPageFlags(ScrollbackPageFlags::ALT_SCREEN_ACTIVE),
+            cols: 80,
+            rows: vec![],
         },
         Message::TerminalEvent {
             terminal_ref: tref,
@@ -605,8 +634,24 @@ fn capability_gating_requirements_are_explicit() {
     assert_eq!(
         Message::ScrollbackGet {
             terminal_ref: tref,
-            offset_from_bottom: 0,
+            anchor: ScrollbackAnchor::OffsetFromBottom(0),
             limit: 10
+        }
+        .required_capability(),
+        Capabilities::SCROLLBACK
+    );
+    assert_eq!(
+        Message::ScrollbackPage {
+            terminal_ref: tref,
+            total_lines: 0,
+            offset_from_bottom: 0,
+            history_epoch: 1,
+            earliest_line_id: 1,
+            first_line_id: 0,
+            truncated_lines: 0,
+            flags: ScrollbackPageFlags::NONE,
+            cols: 80,
+            rows: vec![],
         }
         .required_capability(),
         Capabilities::SCROLLBACK
@@ -652,4 +697,224 @@ fn capability_gating_requirements_are_explicit() {
         .required_capability(),
         Capabilities::EVENTS_PROGRESS
     );
+    assert_eq!(
+        Message::TerminalEvent {
+            terminal_ref: tref,
+            event_seq: 1,
+            event: TerminalEvent::ClipboardSet {
+                target: ClipboardTarget::Clipboard,
+                data: b"abc".to_vec(),
+            }
+        }
+        .required_capability(),
+        Capabilities::EVENTS_CLIPBOARD
+    );
+    assert_eq!(
+        Message::TerminalEvent {
+            terminal_ref: tref,
+            event_seq: 1,
+            event: TerminalEvent::HyperlinkDefine {
+                hyperlink_id: 1,
+                uri: "https://example.com".into(),
+                id_param: None,
+            }
+        }
+        .required_capability(),
+        Capabilities::EVENTS_HYPERLINKS
+    );
+    assert_eq!(
+        Message::TerminalEvent {
+            terminal_ref: tref,
+            event_seq: 1,
+            event: TerminalEvent::FocusChanged { focused: true }
+        }
+        .required_capability(),
+        Capabilities::EVENTS_FOCUS
+    );
+    assert_eq!(
+        Message::TerminalEvent {
+            terminal_ref: tref,
+            event_seq: 1,
+            event: TerminalEvent::MouseModeChanged {
+                tracking: MouseTrackingMode::ButtonEvent,
+                sgr_encoding: true,
+            }
+        }
+        .required_capability(),
+        Capabilities::EVENTS_MOUSE
+    );
+}
+
+#[test]
+fn rejects_malformed_scrollback_and_event_payloads() {
+    let tref = TerminalRef::new(9, 2);
+
+    // Invalid ScrollbackGet: zero line_id anchors and out-of-range limits
+    for bad_req in [
+        Message::ScrollbackGet {
+            terminal_ref: tref,
+            anchor: ScrollbackAnchor::BeforeLineId(0),
+            limit: 10,
+        },
+        Message::ScrollbackGet {
+            terminal_ref: tref,
+            anchor: ScrollbackAnchor::FromLineId(0),
+            limit: 10,
+        },
+        Message::ScrollbackGet {
+            terminal_ref: tref,
+            anchor: ScrollbackAnchor::OffsetFromBottom(0),
+            limit: 0,
+        },
+        Message::ScrollbackGet {
+            terminal_ref: tref,
+            anchor: ScrollbackAnchor::OffsetFromBottom(0),
+            limit: MAX_SCROLLBACK_PAGE_ROWS + 1,
+        },
+    ] {
+        assert!(
+            bad_req.encode_payload().is_err(),
+            "should reject {bad_req:?}"
+        );
+    }
+
+    // Invalid ScrollbackAnchor wire tag (99)
+    let mut raw_get = Message::ScrollbackGet {
+        terminal_ref: tref,
+        anchor: ScrollbackAnchor::OffsetFromBottom(0),
+        limit: 10,
+    }
+    .encode_payload()
+    .unwrap();
+    raw_get[16] = 99;
+    assert!(Message::decode_payload(Opcode::ScrollbackGet, &raw_get).is_err());
+
+    // Invalid ScrollbackPage invariants
+    for bad_page in [
+        Message::ScrollbackPage {
+            terminal_ref: tref,
+            total_lines: 0,
+            offset_from_bottom: 0,
+            history_epoch: 0, // invalid
+            earliest_line_id: 1,
+            first_line_id: 0,
+            truncated_lines: 0,
+            flags: ScrollbackPageFlags::NONE,
+            cols: 80,
+            rows: vec![],
+        },
+        Message::ScrollbackPage {
+            terminal_ref: tref,
+            total_lines: 0,
+            offset_from_bottom: 0,
+            history_epoch: 1,
+            earliest_line_id: 0, // invalid
+            first_line_id: 0,
+            truncated_lines: 0,
+            flags: ScrollbackPageFlags::NONE,
+            cols: 80,
+            rows: vec![],
+        },
+        Message::ScrollbackPage {
+            terminal_ref: tref,
+            total_lines: 0,
+            offset_from_bottom: 0,
+            history_epoch: 1,
+            earliest_line_id: 1,
+            first_line_id: 5, // invalid when rows empty
+            truncated_lines: 0,
+            flags: ScrollbackPageFlags::NONE,
+            cols: 80,
+            rows: vec![],
+        },
+        Message::ScrollbackPage {
+            terminal_ref: tref,
+            total_lines: 1,
+            offset_from_bottom: 0,
+            history_epoch: 1,
+            earliest_line_id: 1,
+            first_line_id: 0, // invalid when rows non-empty
+            truncated_lines: 0,
+            flags: ScrollbackPageFlags::NONE,
+            cols: 80,
+            rows: vec![GridRow::blank(80)],
+        },
+        Message::ScrollbackPage {
+            terminal_ref: tref,
+            total_lines: 0,
+            offset_from_bottom: 0,
+            history_epoch: 1,
+            earliest_line_id: 1,
+            first_line_id: 0,
+            truncated_lines: 0,
+            flags: ScrollbackPageFlags(0x8000), // reserved bit
+            cols: 80,
+            rows: vec![],
+        },
+    ] {
+        assert!(
+            bad_page.encode_payload().is_err(),
+            "should reject {bad_page:?}"
+        );
+    }
+
+    // Invalid TerminalEvent payloads
+    for bad_ev in [
+        Message::TerminalEvent {
+            terminal_ref: tref,
+            event_seq: 0,
+            event: TerminalEvent::Bell,
+        },
+        Message::TerminalEvent {
+            terminal_ref: tref,
+            event_seq: 1,
+            event: TerminalEvent::Progress {
+                state: ProgressState::Normal,
+                percent: 101,
+            },
+        },
+        Message::TerminalEvent {
+            terminal_ref: tref,
+            event_seq: 1,
+            event: TerminalEvent::HyperlinkDefine {
+                hyperlink_id: 0,
+                uri: "https://example.com".into(),
+                id_param: None,
+            },
+        },
+        Message::TerminalEvent {
+            terminal_ref: tref,
+            event_seq: 1,
+            event: TerminalEvent::ClipboardSet {
+                target: ClipboardTarget::Clipboard,
+                data: vec![b'x'; MAX_PASTE_LEN + 1],
+            },
+        },
+    ] {
+        assert!(bad_ev.encode_payload().is_err(), "should reject {bad_ev:?}");
+    }
+
+    // Corrupted wire bytes for TerminalEvent (unknown variant tag & truncated payload)
+    let mut raw_ev = Message::TerminalEvent {
+        terminal_ref: tref,
+        event_seq: 1,
+        event: TerminalEvent::Bell,
+    }
+    .encode_payload()
+    .unwrap();
+    raw_ev[24] = 99;
+    assert!(Message::decode_payload(Opcode::TerminalEvent, &raw_ev).is_err());
+    assert!(Message::decode_payload(Opcode::TerminalEvent, &raw_ev[..10]).is_err());
+
+    // Invalid InputMouse modifiers (reserved bit 7)
+    assert!(Message::InputMouse {
+        terminal_ref: tref,
+        kind: MouseEventKind::Press,
+        button: MouseButton::Left,
+        col: 0,
+        row: 0,
+        modifiers: Modifiers(0x80),
+    }
+    .encode_payload()
+    .is_err());
 }

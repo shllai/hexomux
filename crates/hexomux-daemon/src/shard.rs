@@ -7,8 +7,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use hexomux_proto::{
-    ErrorCode, Incarnation, KeyCode, KeyEventKind, Modifiers, SignalKind, TerminalId, TerminalInfo,
-    TerminalRef, TerminalState, MAX_PASTE_LEN,
+    ErrorCode, Incarnation, KeyCode, KeyEventKind, Message, Modifiers, MouseButton, MouseEventKind,
+    ScrollbackAnchor, SignalKind, TerminalEvent, TerminalId, TerminalInfo, TerminalRef,
+    TerminalState, MAX_PASTE_LEN,
 };
 use pty_process::{OwnedReadPty, OwnedWritePty, Size};
 use rustix::process::{kill_process, kill_process_group, Pid, Signal};
@@ -17,7 +18,9 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
 use tokio::task::LocalSet;
 
 use crate::manifest::TerminalDescriptor;
-use crate::vt::{CanonicalGrid, VtEngine};
+use crate::vt::{
+    CanonicalGrid, VtEngine, DEFAULT_MAX_SCROLLBACK_BYTES, DEFAULT_MAX_SCROLLBACK_LINES,
+};
 
 /// Maximum buffered outbound bytes queued for a single PTY master before applying backpressure.
 const MAX_PENDING_PTY_WRITE_BYTES: usize = 1024 * 1024;
@@ -33,6 +36,31 @@ const CLOSE_GRACE_PERIOD: Duration = Duration::from_millis(200);
 pub struct StateChangeEvent {
     pub terminal_ref: TerminalRef,
     pub state: TerminalState,
+}
+
+/// Ordered one-shot terminal event delivered on a dedicated per-terminal channel separate from
+/// coalesced visual grid frames so `RESYNC` never replays side effects.
+#[derive(Debug, Clone)]
+pub struct SequencedTerminalEvent {
+    pub terminal_ref: TerminalRef,
+    pub event_seq: u64,
+    pub event: TerminalEvent,
+}
+
+/// Configurable per-terminal scrollback bounds passed to each `VtEngine`.
+#[derive(Debug, Clone, Copy)]
+pub struct ScrollbackLimits {
+    pub max_bytes: usize,
+    pub max_lines: Option<usize>,
+}
+
+impl Default for ScrollbackLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: DEFAULT_MAX_SCROLLBACK_BYTES,
+            max_lines: Some(DEFAULT_MAX_SCROLLBACK_LINES),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +81,7 @@ pub struct TerminalHandle {
     grid_tx: watch::Sender<u64>,
     grid_wake: Arc<Notify>,
     state_tx: watch::Sender<(Incarnation, TerminalState)>,
+    event_tx: broadcast::Sender<SequencedTerminalEvent>,
     cmd_tx: mpsc::Sender<TerminalCmd>,
 }
 
@@ -95,6 +124,33 @@ impl TerminalHandle {
 
     pub fn subscribe_state(&self) -> watch::Receiver<(Incarnation, TerminalState)> {
         self.state_tx.subscribe()
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SequencedTerminalEvent> {
+        self.event_tx.subscribe()
+    }
+
+    fn emit_events(
+        &self,
+        incarnation: Incarnation,
+        event_seq: &mut u64,
+        events: Vec<TerminalEvent>,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        let terminal_ref = TerminalRef {
+            terminal_id: self.terminal_id,
+            incarnation,
+        };
+        for event in events {
+            *event_seq = event_seq.saturating_add(1);
+            let _ = self.event_tx.send(SequencedTerminalEvent {
+                terminal_ref,
+                event_seq: *event_seq,
+                event,
+            });
+        }
     }
 
     pub async fn send_cmd(&self, cmd: TerminalCmd) -> Result<(), (ErrorCode, String)> {
@@ -183,7 +239,31 @@ pub enum TerminalCmd {
         key: KeyCode,
         modifiers: Modifiers,
         event_kind: KeyEventKind,
+        allow_kitty_keyboard: bool,
         reply: oneshot::Sender<Result<(), (ErrorCode, String)>>,
+    },
+    InputMouse {
+        client_id: u64,
+        expected_inc: Incarnation,
+        kind: MouseEventKind,
+        button: MouseButton,
+        col: u16,
+        row: u16,
+        modifiers: Modifiers,
+        reply: oneshot::Sender<Result<(), (ErrorCode, String)>>,
+    },
+    InputFocus {
+        client_id: u64,
+        expected_inc: Incarnation,
+        focused: bool,
+        reply: oneshot::Sender<Result<(), (ErrorCode, String)>>,
+    },
+    ScrollbackGet {
+        expected_inc: Incarnation,
+        anchor: ScrollbackAnchor,
+        limit: u16,
+        include_hyperlinks: bool,
+        reply: oneshot::Sender<Result<Message, (ErrorCode, String)>>,
     },
     Resize {
         client_id: u64,
@@ -239,6 +319,13 @@ pub struct ShardPool {
 
 impl ShardPool {
     pub fn new(num_shards: usize) -> io::Result<Self> {
+        Self::with_scrollback_limits(num_shards, ScrollbackLimits::default())
+    }
+
+    pub fn with_scrollback_limits(
+        num_shards: usize,
+        scrollback_limits: ScrollbackLimits,
+    ) -> io::Result<Self> {
         let count = num_shards.max(1);
         let (state_events, _) = broadcast::channel(512);
         let grid_wake = Arc::new(Notify::new());
@@ -252,7 +339,7 @@ impl ShardPool {
             let handle = thread::Builder::new()
                 .name(format!("hexomux-shard-{idx}"))
                 .spawn(move || {
-                    run_shard_thread(rx, ev_tx, wake);
+                    run_shard_thread(rx, ev_tx, wake, scrollback_limits);
                 })?;
             shards.push(tx);
             threads.push(handle);
@@ -347,6 +434,7 @@ fn run_shard_thread(
     mut rx: mpsc::UnboundedReceiver<ShardMsg>,
     state_events: broadcast::Sender<StateChangeEvent>,
     grid_wake: Arc<Notify>,
+    scrollback_limits: ScrollbackLimits,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -377,6 +465,7 @@ fn run_shard_thread(
                         incarnation,
                         created_at_ms,
                         spec,
+                        scrollback_limits,
                         state_events.clone(),
                         Arc::clone(&grid_wake),
                     );
@@ -391,8 +480,12 @@ fn run_shard_thread(
                     }
                 }
                 ShardMsg::LoadRestorable { desc, reply } => {
-                    let res =
-                        create_restorable_actor(desc, state_events.clone(), Arc::clone(&grid_wake));
+                    let res = create_restorable_actor(
+                        desc,
+                        scrollback_limits,
+                        state_events.clone(),
+                        Arc::clone(&grid_wake),
+                    );
                     match res {
                         Ok((handle, cmd_tx)) => {
                             active_cmds.push((handle.terminal_id, cmd_tx));
@@ -494,15 +587,23 @@ fn create_live_actor(
     incarnation: Incarnation,
     created_at_ms: u64,
     spec: SpawnSpec,
+    scrollback_limits: ScrollbackLimits,
     state_events: broadcast::Sender<StateChangeEvent>,
     grid_wake: Arc<Notify>,
 ) -> Result<(Arc<TerminalHandle>, mpsc::Sender<TerminalCmd>), (ErrorCode, String)> {
-    let vt = VtEngine::new(spec.cols, spec.rows).map_err(|e| (ErrorCode::Internal, e))?;
+    let vt = VtEngine::with_scrollback_limits(
+        spec.cols,
+        spec.rows,
+        scrollback_limits.max_bytes,
+        scrollback_limits.max_lines,
+    )
+    .map_err(|e| (ErrorCode::Internal, e))?;
     let (read_pty, write_pty, child) = spawn_child_process(&spec)?;
 
     let initial_grid = Arc::new(vt.grid().clone());
     let (grid_tx, _) = watch::channel(1u64);
     let (state_tx, _) = watch::channel((incarnation, TerminalState::Running));
+    let (event_tx, _) = broadcast::channel(1024);
     let (cmd_tx, cmd_rx) = mpsc::channel(128);
 
     let handle = Arc::new(TerminalHandle {
@@ -519,6 +620,7 @@ fn create_live_actor(
         grid_tx,
         grid_wake,
         state_tx,
+        event_tx,
         cmd_tx: cmd_tx.clone(),
     });
 
@@ -528,6 +630,7 @@ fn create_live_actor(
         vt,
         incarnation,
         TerminalState::Running,
+        scrollback_limits,
         Some(LiveProcess {
             read_pty,
             write_pty,
@@ -542,10 +645,17 @@ fn create_live_actor(
 
 fn create_restorable_actor(
     desc: TerminalDescriptor,
+    scrollback_limits: ScrollbackLimits,
     state_events: broadcast::Sender<StateChangeEvent>,
     grid_wake: Arc<Notify>,
 ) -> Result<(Arc<TerminalHandle>, mpsc::Sender<TerminalCmd>), (ErrorCode, String)> {
-    let vt = VtEngine::new(desc.cols, desc.rows).map_err(|e| (ErrorCode::Internal, e))?;
+    let vt = VtEngine::with_scrollback_limits(
+        desc.cols,
+        desc.rows,
+        scrollback_limits.max_bytes,
+        scrollback_limits.max_lines,
+    )
+    .map_err(|e| (ErrorCode::Internal, e))?;
     let incarnation = desc.inc();
     let state = TerminalState::Exited {
         exit_code: None,
@@ -555,6 +665,7 @@ fn create_restorable_actor(
     let initial_grid = Arc::new(vt.grid().clone());
     let (grid_tx, _) = watch::channel(1u64);
     let (state_tx, _) = watch::channel((incarnation, state));
+    let (event_tx, _) = broadcast::channel(1024);
     let (cmd_tx, cmd_rx) = mpsc::channel(128);
 
     let handle = Arc::new(TerminalHandle {
@@ -571,6 +682,7 @@ fn create_restorable_actor(
         grid_tx,
         grid_wake,
         state_tx,
+        event_tx,
         cmd_tx: cmd_tx.clone(),
     });
 
@@ -580,6 +692,7 @@ fn create_restorable_actor(
         vt,
         incarnation,
         state,
+        scrollback_limits,
         None,
         cmd_rx,
         state_events,
@@ -646,11 +759,13 @@ impl WriteQueue {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn terminal_actor(
     handle: Arc<TerminalHandle>,
     mut vt: VtEngine,
     mut incarnation: Incarnation,
     mut state: TerminalState,
+    scrollback_limits: ScrollbackLimits,
     initial_live: Option<LiveProcess>,
     mut cmd_rx: mpsc::Receiver<TerminalCmd>,
     state_events: broadcast::Sender<StateChangeEvent>,
@@ -662,6 +777,7 @@ async fn terminal_actor(
     let mut read_buf = vec![0u8; 16 * 1024];
     let mut write_queue = WriteQueue::new();
     let mut publish_gen = 1u64;
+    let mut event_seq = 0u64;
     let mut pty_eof = read_pty.is_none();
     let mut sync_deadline: Option<tokio::time::Instant> = None;
     let mut interactive_owner: Option<u64> = None;
@@ -707,6 +823,15 @@ async fn terminal_actor(
                     TerminalCmd::UnregisterSubscriber { client_id } => {
                         if interactive_owner == Some(client_id) {
                             interactive_owner = None;
+                            if vt.is_focused() && matches!(state, TerminalState::Running) {
+                                let (bytes, focus_ev) = vt.encode_focus(false);
+                                if !bytes.is_empty() {
+                                    let _ = write_queue.push(bytes);
+                                }
+                                if let Some(ev) = focus_ev {
+                                    handle.emit_events(incarnation, &mut event_seq, vec![ev]);
+                                }
+                            }
                         }
                         observers.remove(&client_id);
                     }
@@ -746,7 +871,15 @@ async fn terminal_actor(
                             let _ = reply.send(write_queue.push(formatted));
                         }
                     }
-                    TerminalCmd::InputKey { client_id, expected_inc, key, modifiers, event_kind, reply } => {
+                    TerminalCmd::InputKey {
+                        client_id,
+                        expected_inc,
+                        key,
+                        modifiers,
+                        event_kind,
+                        allow_kitty_keyboard,
+                        reply,
+                    } => {
                         if let Err(e) = check_input_dispatch(
                             handle.terminal_id,
                             incarnation,
@@ -758,13 +891,99 @@ async fn terminal_actor(
                         ) {
                             let _ = reply.send(Err(e));
                         } else {
-                            match vt.encode_key(key, modifiers, event_kind) {
+                            match vt.encode_key(key, modifiers, event_kind, allow_kitty_keyboard) {
                                 Ok(encoded) => {
                                     let _ = reply.send(write_queue.push(encoded));
                                 }
                                 Err(e) => {
                                     let _ = reply.send(Err((ErrorCode::Internal, e)));
                                 }
+                            }
+                        }
+                    }
+                    TerminalCmd::InputMouse {
+                        client_id,
+                        expected_inc,
+                        kind,
+                        button,
+                        col,
+                        row,
+                        modifiers,
+                        reply,
+                    } => {
+                        if let Err(e) = check_input_dispatch(
+                            handle.terminal_id,
+                            incarnation,
+                            expected_inc,
+                            state,
+                            client_id,
+                            interactive_owner,
+                            &observers,
+                        ) {
+                            let _ = reply.send(Err(e));
+                        } else {
+                            match vt.encode_mouse(kind, button, col, row, modifiers) {
+                                Ok(encoded) => {
+                                    let _ = reply.send(write_queue.push(encoded));
+                                }
+                                Err(e) => {
+                                    let _ = reply.send(Err((ErrorCode::Internal, e)));
+                                }
+                            }
+                        }
+                    }
+                    TerminalCmd::InputFocus {
+                        client_id,
+                        expected_inc,
+                        focused,
+                        reply,
+                    } => {
+                        if let Err(e) = check_input_dispatch(
+                            handle.terminal_id,
+                            incarnation,
+                            expected_inc,
+                            state,
+                            client_id,
+                            interactive_owner,
+                            &observers,
+                        ) {
+                            let _ = reply.send(Err(e));
+                        } else {
+                            let (encoded, focus_ev) = vt.encode_focus(focused);
+                            let res = write_queue.push(encoded);
+                            if res.is_ok() {
+                                if let Some(ev) = focus_ev {
+                                    handle.emit_events(incarnation, &mut event_seq, vec![ev]);
+                                }
+                            }
+                            let _ = reply.send(res);
+                        }
+                    }
+                    TerminalCmd::ScrollbackGet {
+                        expected_inc,
+                        anchor,
+                        limit,
+                        include_hyperlinks,
+                        reply,
+                    } => {
+                        if expected_inc != incarnation {
+                            let _ = reply.send(Err(incarnation_mismatch(
+                                handle.terminal_id,
+                                incarnation,
+                                expected_inc,
+                            )));
+                            continue;
+                        }
+                        let tref = TerminalRef {
+                            terminal_id: handle.terminal_id,
+                            incarnation,
+                        };
+                        match vt.query_scrollback(tref, anchor, limit, include_hyperlinks) {
+                            Ok(page) => {
+                                let _ = reply.send(Ok(page));
+                            }
+                            Err(e) => {
+                                let _ = reply.send(Err((ErrorCode::Internal, e)));
                             }
                         }
                     }
@@ -786,7 +1005,8 @@ async fn terminal_actor(
                             let _ = wp.resize(Size::new_with_pixel(rows, cols, xpx, ypx));
                         }
                         match vt.resize(cols, rows, cell_width_px, cell_height_px) {
-                            Ok(changed) => {
+                            Ok((changed, events)) => {
+                                handle.emit_events(incarnation, &mut event_seq, events);
                                 if changed {
                                     publish_gen = publish_gen.saturating_add(1);
                                     handle.publish_grid(Arc::new(vt.grid().clone()), publish_gen);
@@ -823,7 +1043,12 @@ async fn terminal_actor(
                         write_queue.clear();
                         sync_deadline = None;
 
-                        let new_vt = match VtEngine::new(spec.cols, spec.rows) {
+                        let new_vt = match VtEngine::with_scrollback_limits(
+                            spec.cols,
+                            spec.rows,
+                            scrollback_limits.max_bytes,
+                            scrollback_limits.max_lines,
+                        ) {
                             Ok(v) => v,
                             Err(e) => {
                                 let _ = reply.send(Err((ErrorCode::Internal, e)));
@@ -833,6 +1058,7 @@ async fn terminal_actor(
                         match spawn_child_process(&spec) {
                             Ok((new_read, new_write, new_child)) => {
                                 incarnation = Incarnation(incarnation.0.saturating_add(1));
+                                event_seq = 0;
                                 state = TerminalState::Running;
                                 vt = new_vt;
                                 read_pty = Some(new_read);
@@ -894,9 +1120,12 @@ async fn terminal_actor(
                     Ok(0) => {
                         pty_eof = true;
                         if vt.is_sync_held() {
-                            if let Ok(true) = vt.force_flush() {
-                                publish_gen = publish_gen.saturating_add(1);
-                                handle.publish_grid(Arc::new(vt.grid().clone()), publish_gen);
+                            if let Ok((changed, events)) = vt.force_flush() {
+                                handle.emit_events(incarnation, &mut event_seq, events);
+                                if changed {
+                                    publish_gen = publish_gen.saturating_add(1);
+                                    handle.publish_grid(Arc::new(vt.grid().clone()), publish_gen);
+                                }
                             }
                             sync_deadline = None;
                         }
@@ -907,6 +1136,8 @@ async fn terminal_actor(
                             &read_buf[..n],
                             &mut write_queue,
                             &handle,
+                            incarnation,
+                            &mut event_seq,
                             &mut publish_gen,
                             &mut sync_deadline,
                         );
@@ -914,9 +1145,12 @@ async fn terminal_actor(
                     Err(err) if is_pty_eof_error(&err) => {
                         pty_eof = true;
                         if vt.is_sync_held() {
-                            if let Ok(true) = vt.force_flush() {
-                                publish_gen = publish_gen.saturating_add(1);
-                                handle.publish_grid(Arc::new(vt.grid().clone()), publish_gen);
+                            if let Ok((changed, events)) = vt.force_flush() {
+                                handle.emit_events(incarnation, &mut event_seq, events);
+                                if changed {
+                                    publish_gen = publish_gen.saturating_add(1);
+                                    handle.publish_grid(Arc::new(vt.grid().clone()), publish_gen);
+                                }
                             }
                             sync_deadline = None;
                         }
@@ -933,9 +1167,12 @@ async fn terminal_actor(
             }, if sync_deadline.is_some() => {
                 sync_deadline = None;
                 if vt.is_sync_held() {
-                    if let Ok(true) = vt.force_flush() {
-                        publish_gen = publish_gen.saturating_add(1);
-                        handle.publish_grid(Arc::new(vt.grid().clone()), publish_gen);
+                    if let Ok((changed, events)) = vt.force_flush() {
+                        handle.emit_events(incarnation, &mut event_seq, events);
+                        if changed {
+                            publish_gen = publish_gen.saturating_add(1);
+                            handle.publish_grid(Arc::new(vt.grid().clone()), publish_gen);
+                        }
                     }
                 }
             }
@@ -966,14 +1203,19 @@ async fn terminal_actor(
                             &mut vt,
                             &mut write_queue,
                             &handle,
+                            incarnation,
+                            &mut event_seq,
                             &mut publish_gen,
                             &mut sync_deadline,
                         ).await;
                     }
                     if vt.is_sync_held() {
-                        if let Ok(true) = vt.force_flush() {
-                            publish_gen = publish_gen.saturating_add(1);
-                            handle.publish_grid(Arc::new(vt.grid().clone()), publish_gen);
+                        if let Ok((changed, events)) = vt.force_flush() {
+                            handle.emit_events(incarnation, &mut event_seq, events);
+                            if changed {
+                                publish_gen = publish_gen.saturating_add(1);
+                                handle.publish_grid(Arc::new(vt.grid().clone()), publish_gen);
+                            }
                         }
                         sync_deadline = None;
                     }
@@ -988,11 +1230,14 @@ async fn terminal_actor(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_vt_bytes(
     vt: &mut VtEngine,
     bytes: &[u8],
     write_queue: &mut WriteQueue,
     handle: &TerminalHandle,
+    incarnation: Incarnation,
+    event_seq: &mut u64,
     publish_gen: &mut u64,
     sync_deadline: &mut Option<tokio::time::Instant>,
 ) {
@@ -1001,6 +1246,9 @@ fn process_vt_bytes(
             for reply in step.pty_replies {
                 let _ = write_queue.push(reply);
             }
+            // Emit ordered one-shot events before publishing grid updates so HyperlinkDefine
+            // enters the event channel ahead of grid frames referencing the new hyperlink_id.
+            handle.emit_events(incarnation, event_seq, step.events);
             if step.sync_held {
                 if sync_deadline.is_none() {
                     *sync_deadline = Some(tokio::time::Instant::now() + SYNC_OUTPUT_HOLD_TIMEOUT);
@@ -1019,12 +1267,15 @@ fn process_vt_bytes(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drain_remaining_pty(
     read_pty: &mut OwnedReadPty,
     read_buf: &mut [u8],
     vt: &mut VtEngine,
     write_queue: &mut WriteQueue,
     handle: &TerminalHandle,
+    incarnation: Incarnation,
+    event_seq: &mut u64,
     publish_gen: &mut u64,
     sync_deadline: &mut Option<tokio::time::Instant>,
 ) {
@@ -1043,6 +1294,8 @@ async fn drain_remaining_pty(
                     &read_buf[..n],
                     write_queue,
                     handle,
+                    incarnation,
+                    event_seq,
                     publish_gen,
                     sync_deadline,
                 );

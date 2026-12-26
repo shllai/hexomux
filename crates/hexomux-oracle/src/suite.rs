@@ -8,11 +8,12 @@ use std::time::{Duration, Instant};
 
 use hexomux_proto::{
     connect_unix_stream, read_frame, write_frame, Capabilities, CellAttrs, CellContent, CellWidth,
-    Color, CursorShape, ErrorCode, FragmentReassembler, FrameFlags, FramedConn, Incarnation,
-    KeyCode, KeyEventKind, Message, Modifiers, ProtocolError, ScreenKind, SignalKind,
-    SubscribeFlags, SubscriptionPriority, TerminalId, TerminalModes, TerminalRef, TerminalState,
-    WaitStatus, DEFAULT_MAX_FRAME_PAYLOAD_LEN, MAX_PASTE_LEN, MIN_FRAME_PAYLOAD_LEN,
-    PROTOCOL_VERSION_V1,
+    ClipboardTarget, Color, CursorShape, ErrorCode, FragmentReassembler, Frame, FrameFlags,
+    FrameHeader, FramedConn, GridRow, Incarnation, KeyCode, KeyEventKind, Message, Modifiers,
+    MouseButton, MouseEventKind, MouseTrackingMode, Opcode, ProgressState, ProtocolError,
+    ScreenKind, ScrollbackAnchor, SignalKind, SubscribeFlags, SubscriptionPriority, TerminalEvent,
+    TerminalId, TerminalModes, TerminalRef, TerminalState, WaitStatus,
+    DEFAULT_MAX_FRAME_PAYLOAD_LEN, MAX_PASTE_LEN, MIN_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION_V1,
 };
 use rustix::process::{kill_process, test_kill_process, Pid, Signal};
 
@@ -74,13 +75,26 @@ struct ExternalDaemon {
 
 impl ExternalDaemon {
     fn start(daemon_bin: &Path, socket_path: &Path, manifest_path: &Path) -> Result<Self, String> {
-        let child = Command::new(daemon_bin)
-            .arg("--socket")
+        Self::start_with_args(daemon_bin, socket_path, manifest_path, &[])
+    }
+
+    fn start_with_args(
+        daemon_bin: &Path,
+        socket_path: &Path,
+        manifest_path: &Path,
+        extra_args: &[&str],
+    ) -> Result<Self, String> {
+        let mut cmd = Command::new(daemon_bin);
+        cmd.arg("--socket")
             .arg(socket_path)
             .arg("--manifest")
             .arg(manifest_path)
             .arg("--default-fps")
-            .arg("120")
+            .arg("120");
+        for a in extra_args {
+            cmd.arg(a);
+        }
+        let child = cmd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -447,6 +461,18 @@ pub fn run_suite(cfg: &OracleConfig) -> Vec<CheckOutcome> {
             "programmatic_cli_send_capture_wait_while_sibling_focused",
             check_programmatic_cli_send_capture_wait_while_sibling_focused,
         ),
+        (
+            "paged_scrollback_anchors_truncation_alt_screen_reflow",
+            check_paged_scrollback_anchors_truncation_alt_screen_reflow,
+        ),
+        (
+            "ordered_events_resync_no_replay_and_extended_input",
+            check_ordered_events_resync_no_replay_and_extended_input,
+        ),
+        (
+            "capability_downgrade_and_negative_matrix",
+            check_capability_downgrade_and_negative_matrix,
+        ),
     ];
 
     let mut outcomes = Vec::new();
@@ -498,12 +524,15 @@ fn check_normal_screen_sgr_cursor_modes(cfg: &OracleConfig) -> Result<String, St
     let manifest = ws.path("manifest.json");
     let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
 
-    let mut client =
-        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let mut restricted = OracleConn::connect(
+        &sock,
+        Capabilities::FRAGMENTATION,
+        DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+    )?;
     // Verify capability gating rejects unnegotiated CAP_SCROLLBACK opcode cleanly!
-    let err_code = client.rpc_expect_error(&Message::ScrollbackGet {
+    let err_code = restricted.rpc_expect_error(&Message::ScrollbackGet {
         terminal_ref: TerminalRef::new(1, 1),
-        offset_from_bottom: 0,
+        anchor: hexomux_proto::ScrollbackAnchor::OffsetFromBottom(0),
         limit: 10,
     })?;
     if err_code != ErrorCode::CapabilityNotNegotiated {
@@ -511,6 +540,10 @@ fn check_normal_screen_sgr_cursor_modes(cfg: &OracleConfig) -> Result<String, St
             "expected CapabilityNotNegotiated for unnegotiated SCROLLBACK_GET, got {err_code:?}"
         ));
     }
+    drop(restricted);
+
+    let mut client =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
 
     let (tref, mut grid) = client.create_driver_terminal(80, 24, &ws.root)?;
     let mut ref_vt = ReferenceVt::new(80, 24)?;
@@ -3296,4 +3329,1034 @@ fn check_programmatic_cli_send_capture_wait_while_sibling_focused(
         "CLI send/capture/wait against detached terminal while sibling focused + flooding verified"
             .into(),
     )
+}
+
+fn oracle_row_text(row: &GridRow) -> String {
+    let mut s = String::new();
+    for cell in &row.cells {
+        if matches!(cell.width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
+            continue;
+        }
+        match &cell.content {
+            CellContent::Empty => s.push(' '),
+            CellContent::Char(ch) => s.push(*ch),
+            CellContent::Grapheme(g) => s.push_str(g),
+        }
+    }
+    s.trim_end().to_owned()
+}
+
+fn check_paged_scrollback_anchors_truncation_alt_screen_reflow(
+    cfg: &OracleConfig,
+) -> Result<String, String> {
+    let ws = TempWorkspace::new("scrollback")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start_with_args(
+        &cfg.daemon_bin,
+        &sock,
+        &manifest,
+        &[
+            "--max-scrollback-lines",
+            "60",
+            "--max-scrollback-bytes",
+            "32768",
+        ],
+    )?;
+
+    let mut client =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let (tref, mut grid) = client.create_driver_terminal(24, 6, &ws.root)?;
+
+    // 1. Emit 36 lines with wide CJK, emoji grapheme, and soft-wrapped line
+    let mut phase1 = String::new();
+    for i in 0..30 {
+        phase1.push_str(&format!("SB-{i:03}\r\n"));
+    }
+    phase1.push_str("WRAP-0123456789ABCDEFGHIJKLMN\r\n");
+    phase1.push_str("UNI 漢字 e\u{0301} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\r\n");
+    phase1.push_str("PHASE1_END\r\n");
+    let p1_file = ws.write_bytes("p1.bin", phase1.as_bytes())?;
+    client.rpc(
+        &Message::InputText {
+            terminal_ref: tref,
+            text: format!("{}\n", p1_file.display()),
+        },
+        Some(&mut grid),
+    )?;
+    client.wait_grid(&mut grid, Duration::from_secs(4), |g| {
+        g.contains_text("PHASE1_END") && g.scrollback_lines >= 25
+    })?;
+    // Verify normal redraws NEVER transmit scrollback rows (grid rows == viewport rows == 6)
+    if grid.rows_data.len() != 6 {
+        return Err(format!(
+            "normal redraw must only contain viewport rows (6), got {}",
+            grid.rows_data.len()
+        ));
+    }
+
+    // 2. Page 1 from bottom (limit 8)
+    let page1 = client.rpc(
+        &Message::ScrollbackGet {
+            terminal_ref: tref,
+            anchor: ScrollbackAnchor::OffsetFromBottom(0),
+            limit: 8,
+        },
+        Some(&mut grid),
+    )?;
+    let (epoch1, first_id1, rows1) = match page1 {
+        Message::ScrollbackPage {
+            history_epoch,
+            first_line_id,
+            rows,
+            cols,
+            flags,
+            ..
+        } => {
+            if cols != 24 || rows.len() != 8 || !flags.has_more_older() {
+                return Err(format!(
+                    "unexpected page1: cols={cols}, len={}, flags={flags:?}",
+                    rows.len()
+                ));
+            }
+            (history_epoch, first_line_id, rows)
+        }
+        other => return Err(format!("expected ScrollbackPage, got {other:?}")),
+    };
+
+    // 3. Stream 10 MORE live lines while holding `first_id1`!
+    let mut phase2 = String::new();
+    for i in 0..10 {
+        phase2.push_str(&format!("LIVE-{i:03}\r\n"));
+    }
+    phase2.push_str("PHASE2_END\r\n");
+    let p2_file = ws.write_bytes("p2.bin", phase2.as_bytes())?;
+    client.rpc(
+        &Message::InputText {
+            terminal_ref: tref,
+            text: format!("{}\n", p2_file.display()),
+        },
+        Some(&mut grid),
+    )?;
+    client.wait_grid(&mut grid, Duration::from_secs(4), |g| {
+        g.contains_text("PHASE2_END")
+    })?;
+
+    // 4. Page 2 using stable `BeforeLineId(first_id1)`: MUST be strictly contiguous with ZERO overlap/gap
+    let page2 = client.rpc(
+        &Message::ScrollbackGet {
+            terminal_ref: tref,
+            anchor: ScrollbackAnchor::BeforeLineId(first_id1),
+            limit: 8,
+        },
+        Some(&mut grid),
+    )?;
+    let (first_id2, rows2) = match page2 {
+        Message::ScrollbackPage {
+            history_epoch,
+            first_line_id,
+            rows,
+            ..
+        } => {
+            if history_epoch != epoch1 || first_line_id + (rows.len() as u64) != first_id1 {
+                return Err(format!(
+                    "anchor continuity failed: epoch={history_epoch} vs {epoch1}, first={first_id1}, prev={first_line_id}+{}",
+                    rows.len()
+                ));
+            }
+            (first_line_id, rows)
+        }
+        other => return Err(format!("expected ScrollbackPage, got {other:?}")),
+    };
+
+    // Verify all rows via FromLineId(1) contain wrapped line + CJK + grapheme and match page1/page2
+    let all_page = client.rpc(
+        &Message::ScrollbackGet {
+            terminal_ref: tref,
+            anchor: ScrollbackAnchor::FromLineId(1),
+            limit: 512,
+        },
+        Some(&mut grid),
+    )?;
+    let all_rows = match all_page {
+        Message::ScrollbackPage { rows, .. } => rows,
+        other => return Err(format!("expected ScrollbackPage, got {other:?}")),
+    };
+    let idx2 = (first_id2 - 1) as usize;
+    let idx1 = (first_id1 - 1) as usize;
+    if all_rows[idx2..idx1] != rows2 || all_rows[idx1..idx1 + rows1.len()] != rows1 {
+        return Err("stable anchor pages diverged from full scrollback range".into());
+    }
+    if !all_rows
+        .iter()
+        .any(|r| r.flags.is_wrapped() && oracle_row_text(r).starts_with("WRAP-0123456789"))
+    {
+        return Err("missing wrapped row in scrollback".into());
+    }
+    if !all_rows.iter().any(|r| {
+        r.cells
+            .iter()
+            .any(|c| c.content == CellContent::Char('漢') && c.width == CellWidth::Wide)
+            && r.cells.iter().any(|c| {
+                c.content
+                    == CellContent::Grapheme("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}".into())
+            })
+    }) {
+        return Err("missing wide CJK or emoji grapheme in scrollback".into());
+    }
+
+    // 5. Alternate screen: returns 0 rows + ALT_SCREEN_ACTIVE, preserving primary scrollback
+    let alt_on = ws.write_bytes("alt_on.bin", b"\x1b[?1049h\x1b[HALT_SCREEN_MARKER")?;
+    client.rpc(
+        &Message::InputText {
+            terminal_ref: tref,
+            text: format!("{}\n", alt_on.display()),
+        },
+        Some(&mut grid),
+    )?;
+    client.wait_grid(&mut grid, Duration::from_secs(4), |g| {
+        g.screen == ScreenKind::Alternate && g.contains_text("ALT_SCREEN_MARKER")
+    })?;
+    let alt_sb = client.rpc(
+        &Message::ScrollbackGet {
+            terminal_ref: tref,
+            anchor: ScrollbackAnchor::OffsetFromBottom(0),
+            limit: 10,
+        },
+        Some(&mut grid),
+    )?;
+    match alt_sb {
+        Message::ScrollbackPage {
+            total_lines,
+            first_line_id,
+            flags,
+            rows,
+            ..
+        } => {
+            if total_lines != 0
+                || first_line_id != 0
+                || !rows.is_empty()
+                || !flags.is_alt_screen_active()
+            {
+                return Err(format!(
+                    "expected empty ALT_SCREEN_ACTIVE page, got total={total_lines} len={} flags={flags:?}",
+                    rows.len()
+                ));
+            }
+        }
+        other => return Err(format!("expected ScrollbackPage, got {other:?}")),
+    }
+
+    let alt_off = ws.write_bytes("alt_off.bin", b"\x1b[?1049l")?;
+    client.rpc(
+        &Message::InputText {
+            terminal_ref: tref,
+            text: format!("{}\n", alt_off.display()),
+        },
+        Some(&mut grid),
+    )?;
+    client.wait_grid(&mut grid, Duration::from_secs(4), |g| {
+        g.screen == ScreenKind::Normal
+    })?;
+    let after_alt = client.rpc(
+        &Message::ScrollbackGet {
+            terminal_ref: tref,
+            anchor: ScrollbackAnchor::BeforeLineId(first_id1),
+            limit: 8,
+        },
+        Some(&mut grid),
+    )?;
+    if let Message::ScrollbackPage { rows, .. } = after_alt {
+        if rows != rows2 {
+            return Err("primary scrollback changed after alt-screen round-trip".into());
+        }
+    } else {
+        return Err("expected ScrollbackPage after alt-screen exit".into());
+    }
+
+    // 6. Resize reflow (24 -> 12 cols): history_epoch increments & rows reflow to 12 cols
+    client.rpc(
+        &Message::Resize {
+            terminal_ref: tref,
+            cols: 12,
+            rows: 6,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        },
+        Some(&mut grid),
+    )?;
+    client.wait_grid(&mut grid, Duration::from_secs(4), |g| g.cols == 12)?;
+    let reflowed = client.rpc(
+        &Message::ScrollbackGet {
+            terminal_ref: tref,
+            anchor: ScrollbackAnchor::OffsetFromBottom(0),
+            limit: 32,
+        },
+        Some(&mut grid),
+    )?;
+    match reflowed {
+        Message::ScrollbackPage {
+            history_epoch,
+            cols,
+            rows,
+            ..
+        } => {
+            if history_epoch <= epoch1 || cols != 12 || rows.is_empty() {
+                return Err(format!(
+                    "expected reflow epoch>{epoch1} cols=12, got epoch={history_epoch} cols={cols} rows={}",
+                    rows.len()
+                ));
+            }
+        }
+        other => return Err(format!("expected ScrollbackPage, got {other:?}")),
+    }
+
+    // 7. Bounded truncation metadata & evicted anchor detection (widen to 60 cols so burst crosses
+    //    multiple libghostty-vt scrollback pages and triggers genuine page pruning)
+    client.rpc(
+        &Message::Resize {
+            terminal_ref: tref,
+            cols: 60,
+            rows: 6,
+            cell_width_px: 8,
+            cell_height_px: 16,
+        },
+        Some(&mut grid),
+    )?;
+    client.wait_grid(&mut grid, Duration::from_secs(4), |g| g.cols == 60)?;
+
+    let mut flood = String::new();
+    for i in 0..3500 {
+        flood.push_str(&format!(
+            "FL-{i:04}-PADDING-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n"
+        ));
+    }
+    flood.push_str("FLOOD_DONE\r\n");
+    let flood_file = ws.write_bytes("flood.bin", flood.as_bytes())?;
+    client.rpc(
+        &Message::InputText {
+            terminal_ref: tref,
+            text: format!("{}\n", flood_file.display()),
+        },
+        Some(&mut grid),
+    )?;
+    client.wait_grid(&mut grid, Duration::from_secs(5), |g| {
+        g.contains_text("FLOOD_DONE")
+    })?;
+    let evicted = client.rpc(
+        &Message::ScrollbackGet {
+            terminal_ref: tref,
+            anchor: ScrollbackAnchor::BeforeLineId(1),
+            limit: 8,
+        },
+        Some(&mut grid),
+    )?;
+    match evicted {
+        Message::ScrollbackPage {
+            truncated_lines,
+            earliest_line_id,
+            flags,
+            rows,
+            ..
+        } => {
+            if truncated_lines == 0
+                || earliest_line_id <= 1
+                || !flags.is_history_truncated()
+                || !flags.is_anchor_evicted()
+                || !rows.is_empty()
+            {
+                return Err(format!(
+                    "expected explicit truncation metadata + ANCHOR_EVICTED, got truncated={truncated_lines} earliest={earliest_line_id} flags={flags:?} len={}",
+                    rows.len()
+                ));
+            }
+        }
+        other => return Err(format!("expected ScrollbackPage, got {other:?}")),
+    }
+
+    // 8. Stale incarnation rejected with IncarnationMismatch
+    let stale_err = client.rpc_expect_error(&Message::ScrollbackGet {
+        terminal_ref: TerminalRef {
+            terminal_id: tref.terminal_id,
+            incarnation: Incarnation(tref.incarnation.0 + 42),
+        },
+        anchor: ScrollbackAnchor::OffsetFromBottom(0),
+        limit: 8,
+    })?;
+    if stale_err != ErrorCode::IncarnationMismatch {
+        return Err(format!("expected IncarnationMismatch, got {stale_err:?}"));
+    }
+
+    client.rpc(
+        &Message::TerminalClose {
+            terminal_ref: tref,
+            force: true,
+        },
+        None,
+    )?;
+    daemon.stop_gracefully()?;
+    Ok("paged scrollback anchors, live continuity, wrap/Unicode, alt-screen, reflow, and bounded truncation verified".into())
+}
+
+fn check_ordered_events_resync_no_replay_and_extended_input(
+    cfg: &OracleConfig,
+) -> Result<String, String> {
+    let ws = TempWorkspace::new("events-ext-input")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+
+    // Negotiate MIN_FRAME_PAYLOAD_LEN (16 KiB) to ALSO exercise fragmented large paste (>160 KiB)!
+    let mut client = OracleConn::connect(&sock, Capabilities::ALL_V1, MIN_FRAME_PAYLOAD_LEN)?;
+
+    let capture_bin = ws.path("pty_stdin.bin");
+    let helper_script = ws.path("pty_probe.py");
+    fs::write(
+        &helper_script,
+        format!(
+            r#"import os, sys, tty, termios, select
+
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+out = sys.stdout.buffer
+
+# Emit Bell, OSC 9;4 progress, OSC 52 clipboard (c + p), OSC 8 hyperlink, mouse 1003+1006,
+# focus 1004, Kitty keyboard >3u, bracketed paste 2004, then marker.
+out.write(
+    b"\x07"
+    b"\x1b]9;4;1;33\x07"
+    b"\x1b]9;4;4;66\x07"
+    b"\x1b]9;4;0;0\x07"
+    b"\x1b]52;c;aGV4b211eA==\x07"
+    b"\x1b]52;p;cHJpbQ==\x07"
+    b"\x1b]8;id=shl83;https://example.com/shl83\x1b\\HYPER\x1b]8;;\x1b\\ "
+    b"\x1b[?1003h\x1b[?1006h"
+    b"\x1b[?1004h"
+    b"\x1b[>3u"
+    b"\x1b[?2004h"
+    b"PROBE_READY\r\n"
+)
+out.flush()
+
+buf = bytearray()
+with open({cap:?}, "wb") as f:
+    while True:
+        r, _, _ = select.select([fd], [], [], 10.0)
+        if not r:
+            break
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        f.write(chunk)
+        f.flush()
+        buf.extend(chunk)
+        if b"__STOP__" in buf:
+            break
+termios.tcsetattr(fd, termios.TCSADRAIN, old)
+"#,
+            cap = capture_bin.to_string_lossy()
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let create_resp = client.rpc(
+        &Message::TerminalCreate {
+            cols: 80,
+            rows: 24,
+            argv: vec![
+                "python3".into(),
+                helper_script.to_string_lossy().into_owned(),
+            ],
+            cwd: Some(ws.root.to_string_lossy().into_owned()),
+            env: vec![],
+        },
+        None,
+    )?;
+    let tref = match create_resp {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected TerminalCreateResponse, got {other:?}")),
+    };
+
+    // Subscribe WITH INCLUDE_EVENTS
+    let mut grid = WireGrid::default();
+    let sub_req = client.alloc_id();
+    client
+        .conn
+        .send_message(
+            sub_req,
+            &Message::Subscribe {
+                terminal_id: tref.terminal_id,
+                incarnation: Some(tref.incarnation),
+                priority: SubscriptionPriority::High,
+                max_fps: 120,
+                flags: SubscribeFlags(
+                    SubscribeFlags::REQUEST_INITIAL_SNAPSHOT | SubscribeFlags::INCLUDE_EVENTS,
+                ),
+            },
+        )
+        .map_err(|e| e.to_string())?;
+
+    let mut events: Vec<(u64, TerminalEvent)> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_sub_resp = false;
+    while Instant::now() < deadline
+        && !(got_sub_resp && grid.contains_text("PROBE_READY") && events.len() >= 8)
+    {
+        client
+            .conn
+            .stream_mut()
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .map_err(|e| e.to_string())?;
+        if let Ok((rid, msg)) = client.conn.recv_message() {
+            if rid == sub_req {
+                got_sub_resp = true;
+            } else if let Message::TerminalEvent {
+                event_seq, event, ..
+            } = msg
+            {
+                events.push((event_seq, event));
+            } else {
+                grid.apply(&msg)?;
+            }
+        }
+    }
+    client
+        .conn
+        .stream_mut()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+
+    // Verify all expected ordered one-shot events arrived with strictly monotonic event_seq
+    for pair in events.windows(2) {
+        if pair[0].0 >= pair[1].0 {
+            return Err(format!("non-monotonic event_seq in {events:?}"));
+        }
+    }
+    let link_id = events
+        .iter()
+        .find_map(|(_, e)| match e {
+            TerminalEvent::HyperlinkDefine {
+                hyperlink_id,
+                uri,
+                id_param,
+            } if uri == "https://example.com/shl83" && id_param.as_deref() == Some("shl83") => {
+                Some(*hyperlink_id)
+            }
+            _ => None,
+        })
+        .ok_or_else(|| format!("missing HyperlinkDefine in {events:?}"))?;
+    if !events.iter().any(|(_, e)| matches!(e, TerminalEvent::Bell))
+        || !events.iter().any(|(_, e)| {
+            matches!(
+                e,
+                TerminalEvent::ClipboardSet {
+                    target: ClipboardTarget::Clipboard,
+                    data
+                } if data == b"hexomux"
+            )
+        })
+        || !events.iter().any(|(_, e)| {
+            matches!(
+                e,
+                TerminalEvent::Progress {
+                    state: ProgressState::Normal,
+                    percent: 33
+                }
+            )
+        })
+        || !events.iter().any(|(_, e)| {
+            matches!(
+                e,
+                TerminalEvent::MouseModeChanged {
+                    tracking: MouseTrackingMode::AnyEvent,
+                    sgr_encoding: true
+                }
+            )
+        })
+    {
+        return Err(format!("missing one-shot event variant in {events:?}"));
+    }
+    // Cell hyperlink_id parity on "HYPER" (cols 0..5 on row 0)
+    for (col, cell) in grid.rows_data[0].cells.iter().enumerate().take(5) {
+        if cell.style.hyperlink_id != link_id {
+            return Err(format!(
+                "cell col {col} hyperlink_id {} != defined {link_id}",
+                cell.style.hyperlink_id
+            ));
+        }
+    }
+
+    // CRITICAL: RESYNC must NEVER replay any prior side effects!
+    let resync_req = client.alloc_id();
+    client
+        .conn
+        .send_message(
+            resync_req,
+            &Message::Resync {
+                terminal_ref: tref,
+                last_seen_seq: grid.frame_seq,
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    let mut got_ok = false;
+    let mut got_snap = false;
+    let mut replayed = Vec::new();
+    let r_end = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < r_end && !(got_ok && got_snap) {
+        let (rid, msg) = client.conn.recv_message().map_err(|e| e.to_string())?;
+        match (rid, msg) {
+            (r, Message::Ok) if r == resync_req => got_ok = true,
+            (0, m @ Message::GridSnapshot { .. }) => {
+                grid.apply(&m)?;
+                got_snap = true;
+            }
+            (
+                0,
+                Message::TerminalEvent {
+                    event_seq, event, ..
+                },
+            ) => {
+                replayed.push((event_seq, event));
+            }
+            _ => {}
+        }
+    }
+    client
+        .conn
+        .stream_mut()
+        .set_read_timeout(Some(Duration::from_millis(120)))
+        .map_err(|e| e.to_string())?;
+    while let Ok((_, msg)) = client.conn.recv_message() {
+        if let Message::TerminalEvent {
+            event_seq, event, ..
+        } = msg
+        {
+            replayed.push((event_seq, event));
+        }
+    }
+    client
+        .conn
+        .stream_mut()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    if !replayed.is_empty() {
+        return Err(format!("RESYNC replayed side effects: {replayed:?}"));
+    }
+
+    // Reconnect observer with INCLUDE_EVENTS: must NOT replay historical side effects either!
+    let mut reconnected =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    reconnected.rpc(
+        &Message::Subscribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            priority: SubscriptionPriority::Normal,
+            max_fps: 60,
+            flags: SubscribeFlags(
+                SubscribeFlags::REQUEST_INITIAL_SNAPSHOT
+                    | SubscribeFlags::INCLUDE_EVENTS
+                    | SubscribeFlags::READ_ONLY,
+            ),
+        },
+        None,
+    )?;
+    reconnected
+        .conn
+        .stream_mut()
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .map_err(|e| e.to_string())?;
+    while let Ok((_, msg)) = reconnected.conn.recv_message() {
+        if let Message::TerminalEvent { event, .. } = msg {
+            return Err(format!(
+                "new subscriber replayed historical one-shot event: {event:?}"
+            ));
+        }
+    }
+
+    // Send extended inputs: INPUT_MOUSE, INPUT_FOCUS, Kitty/CSI-u INPUT_KEY, and 160 KiB fragmented INPUT_PASTE!
+    for msg in [
+        Message::InputMouse {
+            terminal_ref: tref,
+            kind: MouseEventKind::Press,
+            button: MouseButton::Left,
+            col: 4,
+            row: 2,
+            modifiers: Modifiers::NONE,
+        },
+        Message::InputMouse {
+            terminal_ref: tref,
+            kind: MouseEventKind::Release,
+            button: MouseButton::Left,
+            col: 4,
+            row: 2,
+            modifiers: Modifiers::NONE,
+        },
+        Message::InputMouse {
+            terminal_ref: tref,
+            kind: MouseEventKind::ScrollUp,
+            button: MouseButton::None,
+            col: 4,
+            row: 2,
+            modifiers: Modifiers::NONE,
+        },
+        Message::InputFocus {
+            terminal_ref: tref,
+            focused: true,
+        },
+        Message::InputFocus {
+            terminal_ref: tref,
+            focused: false,
+        },
+        Message::InputKey {
+            terminal_ref: tref,
+            key: KeyCode::Escape,
+            modifiers: Modifiers::NONE,
+            event_kind: KeyEventKind::Press,
+        },
+        Message::InputKey {
+            terminal_ref: tref,
+            key: KeyCode::Char('a'),
+            modifiers: Modifiers(Modifiers::CTRL | Modifiers::SHIFT),
+            event_kind: KeyEventKind::Press,
+        },
+        Message::InputKey {
+            terminal_ref: tref,
+            key: KeyCode::Char('a'),
+            modifiers: Modifiers::NONE,
+            event_kind: KeyEventKind::Release,
+        },
+    ] {
+        client.rpc(&msg, Some(&mut grid))?;
+    }
+
+    // Verify FocusChanged events arrived on reconnected observer (in order: true then false)
+    reconnected
+        .conn
+        .stream_mut()
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .map_err(|e| e.to_string())?;
+    let mut focus_events = Vec::new();
+    let f_end = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < f_end && focus_events.len() < 2 {
+        if let Ok((
+            _,
+            Message::TerminalEvent {
+                event: TerminalEvent::FocusChanged { focused },
+                ..
+            },
+        )) = reconnected.conn.recv_message()
+        {
+            focus_events.push(focused);
+        }
+    }
+    if focus_events != vec![true, false] {
+        return Err(format!(
+            "expected FocusChanged [true, false], got {focus_events:?}"
+        ));
+    }
+
+    // Large 160 KiB paste containing embedded bracketed-paste breakout attempts, fragmented over 16 KiB frames!
+    let mut large_paste = vec![b'P'; 160 * 1024];
+    large_paste[1024..1030].copy_from_slice(b"\x1b[201~");
+    large_paste[90_000..90_006].copy_from_slice(b"\x1b[200~");
+    client.rpc(
+        &Message::InputPaste {
+            terminal_ref: tref,
+            data: large_paste,
+        },
+        Some(&mut grid),
+    )?;
+    client.rpc(
+        &Message::InputText {
+            terminal_ref: tref,
+            text: "__STOP__".into(),
+        },
+        Some(&mut grid),
+    )?;
+
+    // Wait for probe process to exit and verify exact PTY bytes received
+    client.rpc(
+        &Message::TerminalWait {
+            terminal_ref: tref,
+            timeout_ms: 8000,
+        },
+        None,
+    )?;
+
+    let captured = fs::read(&capture_bin).map_err(|e| format!("read captured stdin: {e}"))?;
+    let expected_prefix = concat!(
+        "\x1b[<0;5;3M",
+        "\x1b[<0;5;3m",
+        "\x1b[<64;5;3M",
+        "\x1b[I",
+        "\x1b[O",
+        "\x1b[27u",
+        "\x1b[97;6u",
+        "\x1b[97;1:3u",
+        "\x1b[200~",
+    )
+    .as_bytes();
+    if !captured.starts_with(expected_prefix) {
+        return Err(format!(
+            "PTY stdin prefix mismatch: got {:?}",
+            String::from_utf8_lossy(&captured[..captured.len().min(96)])
+        ));
+    }
+    let expected_paste_body_len = (160 * 1024) - 12;
+    let paste_end_marker = b"\x1b[201~__STOP__";
+    if !captured.ends_with(paste_end_marker) {
+        return Err("large bracketed paste did not end with sanitized \\x1b[201~__STOP__".into());
+    }
+    let actual_paste_body =
+        &captured[expected_prefix.len()..captured.len() - paste_end_marker.len()];
+    if actual_paste_body.len() != expected_paste_body_len
+        || !actual_paste_body.iter().all(|&b| b == b'P')
+    {
+        return Err(format!(
+            "large paste body mismatch: len {} != expected {}",
+            actual_paste_body.len(),
+            expected_paste_body_len
+        ));
+    }
+
+    drop(reconnected);
+    client.rpc(
+        &Message::TerminalClose {
+            terminal_ref: tref,
+            force: true,
+        },
+        None,
+    )?;
+    daemon.stop_gracefully()?;
+    Ok("all 6 ordered events, zero RESYNC/reconnect replay, SGR mouse, focus 1004, Kitty CSI-u, and 160 KiB fragmented paste verified".into())
+}
+
+fn check_capability_downgrade_and_negative_matrix(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("cap-downgrade")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest)?;
+
+    // 1. Capabilities::NONE rejects all gated opcodes cleanly and keeps connection alive
+    let mut none = OracleConn::connect(&sock, Capabilities::NONE, MIN_FRAME_PAYLOAD_LEN)?;
+    for msg in [
+        Message::ScrollbackGet {
+            terminal_ref: TerminalRef::new(1, 1),
+            anchor: ScrollbackAnchor::OffsetFromBottom(0),
+            limit: 4,
+        },
+        Message::InputMouse {
+            terminal_ref: TerminalRef::new(1, 1),
+            kind: MouseEventKind::Press,
+            button: MouseButton::Left,
+            col: 0,
+            row: 0,
+            modifiers: Modifiers::NONE,
+        },
+        Message::InputFocus {
+            terminal_ref: TerminalRef::new(1, 1),
+            focused: true,
+        },
+    ] {
+        let code = none.rpc_expect_error(&msg)?;
+        if code != ErrorCode::CapabilityNotNegotiated {
+            return Err(format!("expected CapabilityNotNegotiated, got {code:?}"));
+        }
+    }
+    // Malformed negative wire frame (corrupt ScrollbackAnchor tag = 99) -> server returns InvalidFrame
+    // and closes only that bad connection without affecting other clients!
+    {
+        let bad_stream = connect_unix_stream(&sock).map_err(|e| e.to_string())?;
+        bad_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .map_err(|e| e.to_string())?;
+        let mut bad_conn = FramedConn::new(bad_stream);
+        bad_conn
+            .send_message(
+                1,
+                &Message::Hello {
+                    client_min_version: PROTOCOL_VERSION_V1,
+                    client_max_version: PROTOCOL_VERSION_V1,
+                    capabilities: Capabilities::ALL_V1,
+                    max_frame_payload_len: DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+                    client_name: "bad-wire-client".into(),
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let _ = bad_conn.recv_message().map_err(|e| e.to_string())?;
+
+        let mut corrupt_payload = Message::ScrollbackGet {
+            terminal_ref: TerminalRef::new(1, 1),
+            anchor: ScrollbackAnchor::OffsetFromBottom(0),
+            limit: 4,
+        }
+        .encode_payload()
+        .map_err(|e| e.to_string())?;
+        corrupt_payload[16] = 99; // invalid ScrollbackAnchor tag
+        let corrupt_frame = Frame {
+            header: FrameHeader {
+                version: PROTOCOL_VERSION_V1,
+                opcode: Opcode::ScrollbackGet.to_u16(),
+                flags: FrameFlags::NONE,
+                request_id: 2,
+                payload_len: corrupt_payload.len() as u32,
+            },
+            payload: corrupt_payload,
+        };
+        write_frame(
+            bad_conn.stream_mut(),
+            &corrupt_frame,
+            DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+        )
+        .map_err(|e| e.to_string())?;
+        let (_, resp) = bad_conn.recv_message().map_err(|e| e.to_string())?;
+        if !matches!(
+            resp,
+            Message::Error {
+                code: ErrorCode::InvalidFrame,
+                ..
+            }
+        ) {
+            return Err(format!(
+                "expected InvalidFrame for corrupt anchor, got {resp:?}"
+            ));
+        }
+    }
+    // `none` connection is STILL alive after bad client!
+    let pong = none.rpc(
+        &Message::Ping {
+            nonce: 314,
+            timestamp_us: 0,
+        },
+        None,
+    )?;
+    if !matches!(pong, Message::Pong { nonce: 314, .. }) {
+        return Err(format!("expected Pong(314), got {pong:?}"));
+    }
+    drop(none);
+
+    // 2. Downgrade client (CAP_SCROLLBACK only: NO CAP_KITTY_KEYBOARD, NO CAP_EVENTS_HYPERLINKS)
+    //    verifies legacy Escape encoding (`\x1b` instead of `\x1b[27u`), stripped hyperlink_id == 0
+    //    in both viewport and scrollback, and KITTY_KEYBOARD_ACTIVE == 0!
+    let capture_bin = ws.path("legacy_stdin.bin");
+    let script = ws.path("legacy_probe.py");
+    fs::write(
+        &script,
+        format!(
+            r#"import os, sys, tty, termios, select
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+out = sys.stdout.buffer
+for i in range(12):
+    out.write(f"\x1b]8;id=sb;https://sb.example/{{i}}\x1b\\SBLINK\x1b]8;;\x1b\\ {{i}}\r\n".encode())
+out.write(b"\x1b[>3u\x1b]8;id=vp;https://vp.example\x1b\\VPLINK\x1b]8;;\x1b\\ READY\r\n")
+out.flush()
+r, _, _ = select.select([fd], [], [], 5.0)
+data = os.read(fd, 64) if r else b""
+with open({cap:?}, "wb") as f:
+    f.write(data)
+termios.tcsetattr(fd, termios.TCSADRAIN, old)
+"#,
+            cap = capture_bin.to_string_lossy()
+        ),
+    )
+    .map_err(|e| e.to_string())?;
+
+    let mut legacy = OracleConn::connect(
+        &sock,
+        Capabilities::SCROLLBACK,
+        DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+    )?;
+    let tref = match legacy.rpc(
+        &Message::TerminalCreate {
+            cols: 40,
+            rows: 6,
+            argv: vec!["python3".into(), script.to_string_lossy().into_owned()],
+            cwd: Some(ws.root.to_string_lossy().into_owned()),
+            env: vec![],
+        },
+        None,
+    )? {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected TerminalCreateResponse, got {other:?}")),
+    };
+    let mut lgrid = WireGrid::default();
+    legacy.rpc(
+        &Message::Subscribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 120,
+            flags: SubscribeFlags(
+                SubscribeFlags::REQUEST_INITIAL_SNAPSHOT | SubscribeFlags::INCLUDE_EVENTS,
+            ),
+        },
+        Some(&mut lgrid),
+    )?;
+    legacy.wait_grid(&mut lgrid, Duration::from_secs(4), |g| {
+        g.contains_text("READY") && g.scrollback_lines > 0
+    })?;
+    if (lgrid.modes.0 & TerminalModes::KITTY_KEYBOARD_ACTIVE) != 0 {
+        return Err("KITTY_KEYBOARD_ACTIVE should be masked off for legacy client".into());
+    }
+    for row in &lgrid.rows_data {
+        if row.cells.iter().any(|c| c.style.hyperlink_id != 0) {
+            return Err("hyperlink_id must be 0 when CAP_EVENTS_HYPERLINKS not negotiated".into());
+        }
+    }
+    let sb_page = legacy.rpc(
+        &Message::ScrollbackGet {
+            terminal_ref: tref,
+            anchor: ScrollbackAnchor::OffsetFromBottom(0),
+            limit: 16,
+        },
+        Some(&mut lgrid),
+    )?;
+    if let Message::ScrollbackPage { rows, .. } = sb_page {
+        for row in &rows {
+            if row.cells.iter().any(|c| c.style.hyperlink_id != 0) {
+                return Err(
+                    "scrollback hyperlink_id must be 0 when CAP_EVENTS_HYPERLINKS not negotiated"
+                        .into(),
+                );
+            }
+        }
+    } else {
+        return Err("expected ScrollbackPage".into());
+    }
+    // Send Escape from legacy client (without CAP_KITTY_KEYBOARD) -> PTY receives raw `\x1b`, NOT `\x1b[27u`!
+    legacy.rpc(
+        &Message::InputKey {
+            terminal_ref: tref,
+            key: KeyCode::Escape,
+            modifiers: Modifiers::NONE,
+            event_kind: KeyEventKind::Press,
+        },
+        Some(&mut lgrid),
+    )?;
+    legacy.rpc(
+        &Message::TerminalWait {
+            terminal_ref: tref,
+            timeout_ms: 4000,
+        },
+        None,
+    )?;
+    let got = fs::read(&capture_bin).map_err(|e| format!("read legacy stdin: {e}"))?;
+    if got != b"\x1b" {
+        return Err(format!(
+            "expected downgraded legacy Escape (0x1b), got {got:?}"
+        ));
+    }
+
+    legacy.rpc(
+        &Message::TerminalClose {
+            terminal_ref: tref,
+            force: true,
+        },
+        None,
+    )?;
+    daemon.stop_gracefully()?;
+    Ok("unsupported-capability rejection, corrupt wire isolation, and hyperlink/Kitty downgrade verified".into())
 }

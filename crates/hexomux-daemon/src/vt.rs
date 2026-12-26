@@ -1,21 +1,41 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use ghostty_vt::key::{Action, Encoder as KeyEncoder, Event as KeyEvent, Key, Mods, OptionAsAlt};
+use ghostty_vt::focus::Event as FocusEvent;
+use ghostty_vt::key::{
+    Action, Encoder as KeyEncoder, Event as KeyEvent, Key, KittyKeyFlags, Mods, OptionAsAlt,
+};
+use ghostty_vt::mouse::{
+    Action as MouseAction, Button as GhosttyMouseButton, Encoder as MouseEncoder,
+    EncoderSize as MouseEncoderSize, Event as MouseEvent, Position as MousePosition,
+};
 use ghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RowIterator};
-use ghostty_vt::screen::{CellContentTag, CellWide, Screen};
+use ghostty_vt::screen::{CellContentTag, CellWide, Screen, TrackedGridRef};
 use ghostty_vt::style::{PaletteIndex, RgbColor, StyleColor, Underline};
-use ghostty_vt::terminal::Mode as TermMode;
+use ghostty_vt::terminal::{
+    ClipboardLocation, Mode as TermMode, Point, PointCoordinate, PointSpace,
+    ProgressState as GhosttyProgressState, ScrollViewport,
+};
 use ghostty_vt::{Event as VtEvent, RenderState, Terminal, TerminalOptions};
 
 use hexomux_proto::{
-    Cell, CellAttrs, CellContent, CellStyle, CellWidth, Color, CursorShape, CursorState, DirtyRow,
-    GridRow, KeyCode, KeyEventKind, Message, Modifiers, RowFlags, ScreenKind, TerminalModes,
-    TerminalRef, MAX_GRAPHEME_BYTES, MAX_TITLE_LEN,
+    Cell, CellAttrs, CellContent, CellStyle, CellWidth, ClipboardTarget, Color, CursorShape,
+    CursorState, DirtyRow, GridRow, KeyCode, KeyEventKind, Message, Modifiers, MouseButton,
+    MouseEventKind, MouseTrackingMode, ProgressState, RowFlags, ScreenKind, ScrollbackAnchor,
+    ScrollbackPageFlags, TerminalEvent, TerminalModes, TerminalRef, MAX_GRAPHEME_BYTES,
+    MAX_HYPERLINK_URI_LEN, MAX_PASTE_LEN, MAX_TITLE_LEN,
 };
 
 /// Default per-terminal scrollback memory cap (16 MiB) paired with a 10,000-line cap.
-const DEFAULT_MAX_SCROLLBACK_BYTES: usize = 16 * 1024 * 1024;
-const DEFAULT_MAX_SCROLLBACK_LINES: usize = 10_000;
+pub const DEFAULT_MAX_SCROLLBACK_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_SCROLLBACK_LINES: usize = 10_000;
+
+/// Maximum OSC 8 `id=` parameter byte length per Wire Protocol v1.
+const MAX_HYPERLINK_ID_PARAM_LEN: usize = 256;
+/// Maximum retained entries in the per-terminal hyperlink intern table.
+const MAX_HYPERLINK_TABLE_ENTRIES: usize = 4096;
+/// Maximum buffered bytes inside the streaming OSC 8 parameter observer.
+const MAX_OSC8_OBSERVE_BUF: usize = 4096;
 
 /// Canonical snapshot of a terminal's visible viewport state, decoupled from `!Send` `ghostty-vt`
 /// handles so subscribers can read frames lock-free across tasks.
@@ -137,6 +157,169 @@ impl CanonicalGrid {
     }
 }
 
+/// Bounded streaming observer capturing OSC 8 `id=` parameters for URIs across chunk boundaries.
+#[derive(Debug, Default)]
+struct Osc8Observer {
+    state: Osc8State,
+    buf: Vec<u8>,
+    id_by_uri: HashMap<String, Option<String>>,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Osc8State {
+    #[default]
+    Ground,
+    SawEsc,
+    InOsc,
+    InOscEsc,
+}
+
+impl Osc8Observer {
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            match self.state {
+                Osc8State::Ground => {
+                    if b == 0x1b {
+                        self.state = Osc8State::SawEsc;
+                    }
+                }
+                Osc8State::SawEsc => {
+                    if b == b']' {
+                        self.buf.clear();
+                        self.state = Osc8State::InOsc;
+                    } else if b == 0x1b {
+                        self.state = Osc8State::SawEsc;
+                    } else {
+                        self.state = Osc8State::Ground;
+                    }
+                }
+                Osc8State::InOsc => {
+                    if b == 0x07 {
+                        self.finish_osc();
+                        self.state = Osc8State::Ground;
+                    } else if b == 0x1b {
+                        self.state = Osc8State::InOscEsc;
+                    } else if self.buf.len() < MAX_OSC8_OBSERVE_BUF {
+                        self.buf.push(b);
+                    }
+                }
+                Osc8State::InOscEsc => {
+                    if b == b'\\' {
+                        self.finish_osc();
+                        self.state = Osc8State::Ground;
+                    } else if b == b']' {
+                        self.buf.clear();
+                        self.state = Osc8State::InOsc;
+                    } else {
+                        self.buf.clear();
+                        self.state = Osc8State::Ground;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_osc(&mut self) {
+        if let Some(rest) = self.buf.strip_prefix(b"8;") {
+            if let Some(semi) = rest.iter().position(|&b| b == b';') {
+                let params = &rest[..semi];
+                let uri_bytes = &rest[semi + 1..];
+                if !uri_bytes.is_empty() {
+                    if let Ok(uri_str) = std::str::from_utf8(uri_bytes) {
+                        let uri = truncate_utf8(uri_str, MAX_HYPERLINK_URI_LEN);
+                        let id_param = parse_osc8_id_param(params);
+                        if self.id_by_uri.len() >= MAX_HYPERLINK_TABLE_ENTRIES / 4 {
+                            self.id_by_uri.clear();
+                        }
+                        self.id_by_uri.insert(uri, id_param);
+                    }
+                }
+            }
+        }
+        self.buf.clear();
+    }
+
+    fn id_param_for(&self, uri: &str) -> Option<String> {
+        self.id_by_uri.get(uri).cloned().flatten()
+    }
+}
+
+fn parse_osc8_id_param(params: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(params).ok()?;
+    for part in text.split(':') {
+        if let Some(val) = part.strip_prefix("id=") {
+            if !val.is_empty() {
+                return Some(truncate_utf8(val, MAX_HYPERLINK_ID_PARAM_LEN));
+            }
+        }
+    }
+    None
+}
+
+/// Bounded per-terminal OSC 8 hyperlink intern table assigning monotonic non-zero `u32` IDs.
+#[derive(Debug)]
+struct HyperlinkTable {
+    by_key: HashMap<(String, Option<String>), u32>,
+    next_id: u32,
+}
+
+impl Default for HyperlinkTable {
+    fn default() -> Self {
+        Self {
+            by_key: HashMap::new(),
+            next_id: 1,
+        }
+    }
+}
+
+impl HyperlinkTable {
+    fn intern(
+        &mut self,
+        uri: String,
+        id_param: Option<String>,
+        out_events: Option<&mut Vec<TerminalEvent>>,
+    ) -> u32 {
+        let uri = truncate_utf8(&uri, MAX_HYPERLINK_URI_LEN);
+        if uri.is_empty() {
+            return 0;
+        }
+        let id_param = id_param
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_utf8(&s, MAX_HYPERLINK_ID_PARAM_LEN));
+        let key = (uri.clone(), id_param.clone());
+        if let Some(&existing) = self.by_key.get(&key) {
+            return existing;
+        }
+        if self.by_key.len() >= MAX_HYPERLINK_TABLE_ENTRIES {
+            self.by_key.clear();
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.by_key.insert(key, id);
+        if let Some(events) = out_events {
+            events.push(TerminalEvent::HyperlinkDefine {
+                hyperlink_id: id,
+                uri,
+                id_param,
+            });
+        }
+        id
+    }
+}
+
+/// Side effects produced by feeding a chunk of PTY bytes into [`VtEngine`].
+#[derive(Debug, Default)]
+pub struct VtStepOutput {
+    /// Query replies (DSR, DA, DECRQM, etc.) that must be written back to the PTY master.
+    pub pty_replies: Vec<Vec<u8>>,
+    /// Ordered one-shot terminal events produced by this chunk (never replayed on resync).
+    pub events: Vec<TerminalEvent>,
+    /// Whether the visible grid, cursor, modes, title, or scrollback count changed.
+    pub grid_changed: bool,
+    /// Whether DEC mode 2026 synchronized output is currently holding publication.
+    pub sync_held: bool,
+}
+
 /// `!Send` per-terminal VT engine backed by `libghostty-vt`.
 ///
 /// Lives exclusively on its assigned Tokio `LocalSet` shard thread.
@@ -145,33 +328,56 @@ pub struct VtEngine {
     render_state: RenderState,
     row_iter: RowIterator,
     cell_iter: CellIterator,
+    sb_render_state: RenderState,
+    sb_row_iter: RowIterator,
+    sb_cell_iter: CellIterator,
     key_encoder: KeyEncoder,
+    mouse_encoder: MouseEncoder,
     grid: CanonicalGrid,
     render_held: bool,
     grapheme_scratch: String,
-}
-
-/// Side effects produced by feeding a chunk of PTY bytes into [`VtEngine`].
-#[derive(Debug, Default)]
-pub struct VtStepOutput {
-    /// Query replies (DSR, DA, DECRQM, etc.) that must be written back to the PTY master.
-    pub pty_replies: Vec<Vec<u8>>,
-    /// Whether the visible grid, cursor, modes, title, or scrollback count changed.
-    pub grid_changed: bool,
-    /// Whether DEC mode 2026 synchronized output is currently holding publication.
-    pub sync_held: bool,
+    uri_scratch: Vec<u8>,
+    osc8_observer: Osc8Observer,
+    hyperlinks: HyperlinkTable,
+    // Mouse & focus state
+    last_mouse_mode: (MouseTrackingMode, bool),
+    mouse_any_button_pressed: bool,
+    cell_width_px: u16,
+    cell_height_px: u16,
+    focused: Option<bool>,
+    // Stable scrollback line anchor & truncation tracking
+    history_epoch: u64,
+    earliest_line_id: u64,
+    next_line_id: u64,
+    truncated_lines: u64,
+    tail_pin: Option<(TrackedGridRef, u64)>,
+    primary_cols_at_last_sync: u16,
 }
 
 impl VtEngine {
     pub fn new(cols: u16, rows: u16) -> Result<Self, String> {
+        Self::with_scrollback_limits(
+            cols,
+            rows,
+            DEFAULT_MAX_SCROLLBACK_BYTES,
+            Some(DEFAULT_MAX_SCROLLBACK_LINES),
+        )
+    }
+
+    pub fn with_scrollback_limits(
+        cols: u16,
+        rows: u16,
+        max_scrollback_bytes: usize,
+        max_scrollback_lines: Option<usize>,
+    ) -> Result<Self, String> {
         let mut term = Terminal::new(TerminalOptions {
             cols,
             rows,
-            max_scrollback: DEFAULT_MAX_SCROLLBACK_BYTES,
+            max_scrollback: max_scrollback_bytes,
         })
         .map_err(|e| format!("ghostty Terminal::new failed: {e}"))?;
 
-        let _ = term.set_scrollback_max_lines(Some(DEFAULT_MAX_SCROLLBACK_LINES));
+        let _ = term.set_scrollback_max_lines(max_scrollback_lines);
         // Enable mode 2027 (Unicode grapheme clustering) by default so ZWJ emoji and combining
         // sequences cluster natively out of the box (apps can still toggle via CSI ? 2027 l/h).
         let _ = term.set_mode(TermMode::GRAPHEME_CLUSTER, true);
@@ -182,20 +388,47 @@ impl VtEngine {
             RowIterator::new().map_err(|e| format!("ghostty RowIterator::new failed: {e}"))?;
         let cell_iter =
             CellIterator::new().map_err(|e| format!("ghostty CellIterator::new failed: {e}"))?;
+        let sb_render_state =
+            RenderState::new().map_err(|e| format!("ghostty sb RenderState::new failed: {e}"))?;
+        let sb_row_iter =
+            RowIterator::new().map_err(|e| format!("ghostty sb RowIterator::new failed: {e}"))?;
+        let sb_cell_iter =
+            CellIterator::new().map_err(|e| format!("ghostty sb CellIterator::new failed: {e}"))?;
         let key_encoder =
             KeyEncoder::new().map_err(|e| format!("ghostty KeyEncoder::new failed: {e}"))?;
+        let mouse_encoder =
+            MouseEncoder::new().map_err(|e| format!("ghostty MouseEncoder::new failed: {e}"))?;
 
         let mut engine = Self {
             term,
             render_state,
             row_iter,
             cell_iter,
+            sb_render_state,
+            sb_row_iter,
+            sb_cell_iter,
             key_encoder,
+            mouse_encoder,
             grid: CanonicalGrid::blank(cols, rows),
             render_held: false,
             grapheme_scratch: String::with_capacity(64),
+            uri_scratch: Vec::with_capacity(256),
+            osc8_observer: Osc8Observer::default(),
+            hyperlinks: HyperlinkTable::default(),
+            last_mouse_mode: (MouseTrackingMode::Off, false),
+            mouse_any_button_pressed: false,
+            cell_width_px: 10,
+            cell_height_px: 20,
+            focused: None,
+            history_epoch: 1,
+            earliest_line_id: 1,
+            next_line_id: 1,
+            truncated_lines: 0,
+            tail_pin: None,
+            primary_cols_at_last_sync: cols,
         };
-        engine.sync_grid(true)?;
+        let mut init_events = Vec::new();
+        engine.sync_grid(true, &mut init_events)?;
         Ok(engine)
     }
 
@@ -207,8 +440,14 @@ impl VtEngine {
         self.render_held
     }
 
-    /// Feed raw PTY output bytes into `libghostty-vt` and update the canonical grid.
+    pub fn is_focused(&self) -> bool {
+        self.focused == Some(true)
+    }
+
+    /// Feed raw PTY output bytes into `libghostty-vt` and update the canonical grid, scrollback
+    /// line anchors, and one-shot terminal events.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<VtStepOutput, String> {
+        self.osc8_observer.feed(bytes);
         self.term.vt_write(bytes);
 
         let mut out = VtStepOutput::default();
@@ -222,29 +461,63 @@ impl VtEngine {
                 VtEvent::RenderHold(held) => {
                     self.render_held = held;
                 }
+                VtEvent::Bell => {
+                    out.events.push(TerminalEvent::Bell);
+                }
+                VtEvent::ClipboardWrite(cw) => {
+                    let target = map_clipboard_location(cw.location);
+                    let data = extract_clipboard_payload(&cw.contents);
+                    if data.len() <= MAX_PASTE_LEN {
+                        out.events
+                            .push(TerminalEvent::ClipboardSet { target, data });
+                    }
+                }
+                VtEvent::ProgressReport { state, progress } => {
+                    let mapped_state = map_progress_state(state);
+                    let percent = match mapped_state {
+                        ProgressState::Hidden => 0,
+                        _ => progress.unwrap_or(0).min(100),
+                    };
+                    out.events.push(TerminalEvent::Progress {
+                        state: mapped_state,
+                        percent,
+                    });
+                }
                 VtEvent::TitleChanged(_)
-                | VtEvent::Bell
                 | VtEvent::PwdChanged(_)
-                | VtEvent::ClipboardWrite(_)
-                | VtEvent::DesktopNotification { .. }
-                | VtEvent::ProgressReport { .. } => {}
+                | VtEvent::DesktopNotification { .. } => {}
             }
         }
+
+        // Emit one-shot MouseModeChanged event if effective mouse tracking or SGR mode changed.
+        let mouse_mode = extract_mouse_mode(&self.term);
+        if mouse_mode != self.last_mouse_mode {
+            self.last_mouse_mode = mouse_mode;
+            out.events.push(TerminalEvent::MouseModeChanged {
+                tracking: mouse_mode.0,
+                sgr_encoding: mouse_mode.1,
+            });
+        }
+
+        // Update stable primary-screen scrollback line anchors and truncation counters.
+        self.update_scrollback_tracking(false);
 
         // Also check the mode flag directly in case 2026 was toggled in the same chunk.
         self.render_held = self.term.mode(TermMode::SYNC_OUTPUT).unwrap_or(false);
         out.sync_held = self.render_held;
 
         if !self.render_held {
-            out.grid_changed = self.sync_grid(false)?;
+            out.grid_changed = self.sync_grid(false, &mut out.events)?;
         }
         Ok(out)
     }
 
     /// Force-flush the canonical grid even if synchronized output was held (safety timeout).
-    pub fn force_flush(&mut self) -> Result<bool, String> {
+    pub fn force_flush(&mut self) -> Result<(bool, Vec<TerminalEvent>), String> {
         self.render_held = false;
-        self.sync_grid(false)
+        let mut events = Vec::new();
+        let changed = self.sync_grid(false, &mut events)?;
+        Ok((changed, events))
     }
 
     /// Resize the VT terminal grid and immediately produce a full atomic snapshot frame.
@@ -254,7 +527,14 @@ impl VtEngine {
         rows: u16,
         cell_width_px: u16,
         cell_height_px: u16,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Vec<TerminalEvent>), String> {
+        let old_cols = self.grid.cols;
+        if cell_width_px > 0 {
+            self.cell_width_px = cell_width_px;
+        }
+        if cell_height_px > 0 {
+            self.cell_height_px = cell_height_px;
+        }
         self.term
             .resize(
                 cols,
@@ -263,7 +543,288 @@ impl VtEngine {
                 u32::from(cell_height_px),
             )
             .map_err(|e| format!("ghostty resize failed: {e}"))?;
-        self.sync_grid(true)
+
+        let cols_changed = cols != old_cols;
+        self.update_scrollback_tracking(cols_changed);
+
+        let mut events = Vec::new();
+        let changed = self.sync_grid(true, &mut events)?;
+        Ok((changed, events))
+    }
+
+    /// Answer an on-demand `SCROLLBACK_GET` query with stable line anchors and explicit
+    /// truncation metadata without mutating live viewport state or firing redraws.
+    pub fn query_scrollback(
+        &mut self,
+        terminal_ref: TerminalRef,
+        anchor: ScrollbackAnchor,
+        limit: u16,
+        include_hyperlinks: bool,
+    ) -> Result<Message, String> {
+        let screen = self
+            .term
+            .active_screen()
+            .map_err(|e| format!("ghostty active_screen failed: {e}"))?;
+        let cols = self.grid.cols;
+        let mut flags_bits = 0u16;
+        if self.truncated_lines > 0 {
+            flags_bits |= ScrollbackPageFlags::HISTORY_TRUNCATED;
+        }
+
+        if screen == Screen::Alternate {
+            flags_bits |= ScrollbackPageFlags::ALT_SCREEN_ACTIVE;
+            return Ok(Message::ScrollbackPage {
+                terminal_ref,
+                total_lines: 0,
+                offset_from_bottom: 0,
+                history_epoch: self.history_epoch,
+                earliest_line_id: self.earliest_line_id,
+                first_line_id: 0,
+                truncated_lines: self.truncated_lines,
+                flags: ScrollbackPageFlags(flags_bits),
+                cols,
+                rows: Vec::new(),
+            });
+        }
+
+        self.update_scrollback_tracking(false);
+        let total_u64 = self.next_line_id.saturating_sub(self.earliest_line_id);
+        let total = total_u64 as usize;
+        let limit_usize = usize::from(limit);
+
+        let (start_idx, end_idx, anchor_evicted) = match anchor {
+            ScrollbackAnchor::OffsetFromBottom(offset) => {
+                let off = offset as usize;
+                if off >= total {
+                    let evicted = self.truncated_lines > 0 && off > 0;
+                    (0, 0, evicted)
+                } else {
+                    let end = total - off;
+                    let start = end.saturating_sub(limit_usize);
+                    (start, end, false)
+                }
+            }
+            ScrollbackAnchor::BeforeLineId(line_id) => {
+                if line_id <= self.earliest_line_id {
+                    let evicted = line_id < self.earliest_line_id
+                        || (line_id == self.earliest_line_id && self.truncated_lines > 0);
+                    (0, 0, evicted)
+                } else {
+                    let clamped_end_id = line_id.min(self.next_line_id);
+                    let end = (clamped_end_id - self.earliest_line_id) as usize;
+                    let start = end.saturating_sub(limit_usize);
+                    (start, end, false)
+                }
+            }
+            ScrollbackAnchor::FromLineId(line_id) => {
+                if line_id < self.earliest_line_id {
+                    let end = limit_usize.min(total);
+                    (0, end, true)
+                } else if line_id >= self.next_line_id {
+                    (total, total, false)
+                } else {
+                    let start = (line_id - self.earliest_line_id) as usize;
+                    let end = (start + limit_usize).min(total);
+                    (start, end, false)
+                }
+            }
+        };
+
+        if anchor_evicted {
+            flags_bits |= ScrollbackPageFlags::ANCHOR_EVICTED;
+        }
+
+        let count = end_idx.saturating_sub(start_idx);
+        let mut extracted_rows = Vec::with_capacity(count);
+        if count > 0 {
+            let extract_res = self.extract_history_range(
+                start_idx,
+                count,
+                cols,
+                include_hyperlinks,
+                &mut extracted_rows,
+            );
+            // Always restore the terminal viewport to Bottom (active area), even on error.
+            self.term.scroll_viewport(ScrollViewport::Bottom);
+            extract_res?;
+        }
+
+        if start_idx > 0 && !extracted_rows.is_empty() {
+            flags_bits |= ScrollbackPageFlags::HAS_MORE_OLDER;
+        }
+
+        let first_line_id = if extracted_rows.is_empty() {
+            0
+        } else {
+            self.earliest_line_id + (start_idx as u64)
+        };
+        let offset_from_bottom = if extracted_rows.is_empty() {
+            match anchor {
+                ScrollbackAnchor::OffsetFromBottom(off) => off,
+                _ => 0,
+            }
+        } else {
+            total.saturating_sub(end_idx).min(u32::MAX as usize) as u32
+        };
+
+        Ok(Message::ScrollbackPage {
+            terminal_ref,
+            total_lines: total.min(u32::MAX as usize) as u32,
+            offset_from_bottom,
+            history_epoch: self.history_epoch,
+            earliest_line_id: self.earliest_line_id,
+            first_line_id,
+            truncated_lines: self.truncated_lines,
+            flags: ScrollbackPageFlags(flags_bits),
+            cols,
+            rows: extracted_rows,
+        })
+    }
+
+    fn extract_history_range(
+        &mut self,
+        start_idx: usize,
+        count: usize,
+        cols: u16,
+        include_hyperlinks: bool,
+        out_rows: &mut Vec<GridRow>,
+    ) -> Result<(), String> {
+        let viewport_rows = usize::from(self.grid.rows).max(1);
+        let mut cur = start_idx;
+        let target_end = start_idx + count;
+
+        while cur < target_end {
+            self.term.scroll_viewport(ScrollViewport::Row(cur));
+            let snap = self
+                .sb_render_state
+                .update(&self.term)
+                .map_err(|e| format!("ghostty sb render_state.update failed: {e}"))?;
+            let remaining = target_end - cur;
+            let to_take = remaining.min(viewport_rows);
+            let mut taken = 0usize;
+
+            {
+                let mut ri = self
+                    .sb_row_iter
+                    .update(&snap)
+                    .map_err(|e| format!("ghostty sb rows.update failed: {e}"))?;
+                while taken < to_take {
+                    let Some(row) = ri.next() else {
+                        break;
+                    };
+                    let mut grid_row = extract_row(
+                        row,
+                        &mut self.sb_cell_iter,
+                        cols,
+                        &mut self.grapheme_scratch,
+                        &self.term,
+                        PointSpace::Viewport,
+                        taken as u32,
+                        include_hyperlinks,
+                        &self.osc8_observer,
+                        &mut self.hyperlinks,
+                        &mut self.uri_scratch,
+                        None,
+                    )?;
+                    if !include_hyperlinks {
+                        for cell in &mut grid_row.cells {
+                            cell.style.hyperlink_id = 0;
+                        }
+                    }
+                    out_rows.push(grid_row);
+                    taken += 1;
+                }
+            }
+            let _ = snap.clean();
+            if taken == 0 {
+                break;
+            }
+            cur += taken;
+        }
+        Ok(())
+    }
+
+    fn update_scrollback_tracking(&mut self, force_new_epoch: bool) {
+        if self.term.active_screen() != Ok(Screen::Primary) {
+            return;
+        }
+        let cur_cols = self.term.cols().unwrap_or(self.grid.cols);
+        let new_count = self.term.scrollback_rows().unwrap_or(0) as u64;
+
+        if force_new_epoch || cur_cols != self.primary_cols_at_last_sync {
+            self.primary_cols_at_last_sync = cur_cols;
+            self.history_epoch = self.history_epoch.saturating_add(1);
+            self.earliest_line_id = self.next_line_id;
+            self.next_line_id = self.earliest_line_id.saturating_add(new_count);
+            self.repin_scrollback_tail(new_count);
+            return;
+        }
+
+        let old_count = self.next_line_id.saturating_sub(self.earliest_line_id);
+        if new_count == 0 {
+            if old_count > 0 {
+                self.truncated_lines = self.truncated_lines.saturating_add(old_count);
+                self.earliest_line_id = self.next_line_id;
+                self.history_epoch = self.history_epoch.saturating_add(1);
+            }
+            self.tail_pin = None;
+            return;
+        }
+
+        let pin_resolved =
+            self.tail_pin
+                .as_ref()
+                .and_then(|(pin, pin_id)| match pin.point(PointSpace::History) {
+                    Ok(Some(pt)) => Some((u64::from(pt.y), *pin_id)),
+                    _ => None,
+                });
+
+        if let Some((pin_y, pin_id)) = pin_resolved {
+            if pin_y < new_count && pin_id > pin_y {
+                let new_earliest = pin_id - pin_y;
+                if new_earliest > self.earliest_line_id {
+                    self.truncated_lines = self
+                        .truncated_lines
+                        .saturating_add(new_earliest - self.earliest_line_id);
+                }
+                self.earliest_line_id = new_earliest;
+                self.next_line_id = new_earliest.saturating_add(new_count);
+            } else {
+                self.truncated_lines = self.truncated_lines.saturating_add(old_count);
+                self.earliest_line_id = self.next_line_id;
+                self.next_line_id = self.earliest_line_id.saturating_add(new_count);
+            }
+        } else if old_count == 0 {
+            self.next_line_id = self.earliest_line_id.saturating_add(new_count);
+        } else {
+            // Prior tail pin was evicted (massive burst, clear scrollback, or vertical pull-out).
+            self.truncated_lines = self.truncated_lines.saturating_add(old_count);
+            self.earliest_line_id = self.next_line_id;
+            self.next_line_id = self.earliest_line_id.saturating_add(new_count);
+        }
+
+        self.repin_scrollback_tail(new_count);
+    }
+
+    fn repin_scrollback_tail(&mut self, new_count: u64) {
+        if new_count == 0 {
+            self.tail_pin = None;
+            return;
+        }
+        let tail_y = (new_count - 1).min(u64::from(u32::MAX)) as u32;
+        let tail_id = self.next_line_id.saturating_sub(1);
+        let point = Point::History(PointCoordinate { x: 0, y: tail_y });
+        if let Some((ref mut existing_pin, ref mut existing_id)) = self.tail_pin {
+            if existing_pin.set(&mut self.term, point).is_ok() {
+                *existing_id = tail_id;
+                return;
+            }
+        }
+        self.tail_pin = self
+            .term
+            .track_grid_ref(point)
+            .ok()
+            .map(|pin| (pin, tail_id));
     }
 
     /// Format paste bytes, applying bracketed-paste framing and breakout sanitization when active.
@@ -292,12 +853,14 @@ impl VtEngine {
         out
     }
 
-    /// Encode a protocol `INPUT_KEY` event according to the terminal's active keyboard modes.
+    /// Encode a protocol `INPUT_KEY` event according to the terminal's active keyboard modes
+    /// (cleanly downgrading to legacy xterm encoding when `allow_kitty_keyboard` is `false`).
     pub fn encode_key(
         &mut self,
         key: KeyCode,
         modifiers: Modifiers,
         event_kind: KeyEventKind,
+        allow_kitty_keyboard: bool,
     ) -> Result<Vec<u8>, String> {
         // Legacy fallback for Null.
         if let KeyCode::Null = key {
@@ -309,6 +872,9 @@ impl VtEngine {
         }
 
         self.key_encoder.set_options_from_terminal(&self.term);
+        if !allow_kitty_keyboard {
+            self.key_encoder.set_kitty_flags(KittyKeyFlags::empty());
+        }
         // On macOS, libghostty-vt resets macos_option_as_alt to False in set_options_from_terminal;
         // protocol Modifiers::ALT explicitly represents Alt/Meta Escape-prefix semantics.
         self.key_encoder.set_macos_option_as_alt(OptionAsAlt::True);
@@ -346,12 +912,27 @@ impl VtEngine {
                     ev.set_key(gkey);
                     ev.set_unshifted_codepoint(unshifted);
                     if has_ctrl_or_alt {
-                        // Let ghostty derive Ctrl/Alt control sequences from key + mods + unshifted_codepoint.
+                        // Let ghostty derive Ctrl/Alt/Super control or CSI-u sequences from key + mods + unshifted_codepoint.
                         ev.set_utf8::<&str>(None);
                     } else {
                         if mods.contains(Mods::SHIFT) {
                             ev.set_consumed_mods(Mods::SHIFT);
                         }
+                        let text = ch.encode_utf8(&mut utf8_buf);
+                        ev.set_utf8(Some(text));
+                    }
+                } else if allow_kitty_keyboard
+                    && self
+                        .term
+                        .kitty_keyboard_flags()
+                        .is_ok_and(|f| !f.is_empty())
+                {
+                    ev.set_mods(mods);
+                    ev.set_key(Key::Unidentified);
+                    ev.set_unshifted_codepoint(ch);
+                    if has_ctrl_or_alt {
+                        ev.set_utf8::<&str>(None);
+                    } else {
                         let text = ch.encode_utf8(&mut utf8_buf);
                         ev.set_utf8(Some(text));
                     }
@@ -384,8 +965,135 @@ impl VtEngine {
         Ok(out)
     }
 
+    /// Encode a negotiated `INPUT_MOUSE` event according to the terminal's active mouse tracking
+    /// and encoding modes (producing zero bytes when mouse reporting is off).
+    pub fn encode_mouse(
+        &mut self,
+        kind: MouseEventKind,
+        button: MouseButton,
+        col: u16,
+        row: u16,
+        modifiers: Modifiers,
+    ) -> Result<Vec<u8>, String> {
+        if !self.term.is_mouse_tracking().unwrap_or(false) {
+            return Ok(Vec::new());
+        }
+
+        let (action, gbutton, any_pressed_now, next_any_pressed) = match kind {
+            MouseEventKind::Press => (MouseAction::Press, map_mouse_button(button), true, true),
+            MouseEventKind::Release => (
+                MouseAction::Release,
+                map_mouse_button(button),
+                self.mouse_any_button_pressed,
+                false,
+            ),
+            MouseEventKind::Move => {
+                let mapped = map_mouse_button(button);
+                let held = self.mouse_any_button_pressed || mapped.is_some();
+                (
+                    MouseAction::Motion,
+                    mapped,
+                    held,
+                    self.mouse_any_button_pressed,
+                )
+            }
+            MouseEventKind::ScrollUp => (
+                MouseAction::Press,
+                Some(GhosttyMouseButton::Four),
+                self.mouse_any_button_pressed,
+                self.mouse_any_button_pressed,
+            ),
+            MouseEventKind::ScrollDown => (
+                MouseAction::Press,
+                Some(GhosttyMouseButton::Five),
+                self.mouse_any_button_pressed,
+                self.mouse_any_button_pressed,
+            ),
+            MouseEventKind::ScrollLeft => (
+                MouseAction::Press,
+                Some(GhosttyMouseButton::Six),
+                self.mouse_any_button_pressed,
+                self.mouse_any_button_pressed,
+            ),
+            MouseEventKind::ScrollRight => (
+                MouseAction::Press,
+                Some(GhosttyMouseButton::Seven),
+                self.mouse_any_button_pressed,
+                self.mouse_any_button_pressed,
+            ),
+        };
+
+        self.mouse_encoder.set_options_from_terminal(&self.term);
+        let cw = u32::from(self.cell_width_px.max(1));
+        let ch = u32::from(self.cell_height_px.max(1));
+        self.mouse_encoder.set_size(MouseEncoderSize {
+            screen_width: u32::from(self.grid.cols.max(1)) * cw,
+            screen_height: u32::from(self.grid.rows.max(1)) * ch,
+            cell_width: cw,
+            cell_height: ch,
+            padding_top: 0,
+            padding_bottom: 0,
+            padding_right: 0,
+            padding_left: 0,
+        });
+        self.mouse_encoder.set_any_button_pressed(any_pressed_now);
+        self.mouse_encoder.set_track_last_cell(false);
+
+        let clamped_col = col.min(self.grid.cols.saturating_sub(1));
+        let clamped_row = row.min(self.grid.rows.saturating_sub(1));
+        let pos = MousePosition {
+            x: (f32::from(clamped_col) + 0.5) * (cw as f32),
+            y: (f32::from(clamped_row) + 0.5) * (ch as f32),
+        };
+
+        let mut ev =
+            MouseEvent::new().map_err(|e| format!("ghostty MouseEvent::new failed: {e}"))?;
+        ev.set_action(action)
+            .set_button(gbutton)
+            .set_mods(map_modifiers(modifiers))
+            .set_position(pos);
+
+        let mut out = Vec::new();
+        self.mouse_encoder
+            .encode_to_vec(&ev, &mut out)
+            .map_err(|e| format!("ghostty mouse encode failed: {e}"))?;
+        self.mouse_any_button_pressed = next_any_pressed;
+        Ok(out)
+    }
+
+    /// Encode a negotiated `INPUT_FOCUS` event (emitting `\x1b[I`/`\x1b[O` only when DEC mode 1004
+    /// focus reporting is enabled) and produce a one-shot `FocusChanged` event on transitions.
+    pub fn encode_focus(&mut self, focused: bool) -> (Vec<u8>, Option<TerminalEvent>) {
+        let pty_bytes = if self.term.mode(TermMode::FOCUS_EVENT).unwrap_or(false) {
+            let mut buf = [0u8; 8];
+            let ev = if focused {
+                FocusEvent::Gained
+            } else {
+                FocusEvent::Lost
+            };
+            match ev.encode(&mut buf) {
+                Ok(n) => buf[..n].to_vec(),
+                Err(_) => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
+        let changed_ev = if self.focused != Some(focused) {
+            self.focused = Some(focused);
+            Some(TerminalEvent::FocusChanged { focused })
+        } else {
+            None
+        };
+        (pty_bytes, changed_ev)
+    }
+
     /// Synchronize `self.grid` from `self.term` via `self.render_state`.
-    fn sync_grid(&mut self, force_snapshot: bool) -> Result<bool, String> {
+    fn sync_grid(
+        &mut self,
+        force_snapshot: bool,
+        out_events: &mut Vec<TerminalEvent>,
+    ) -> Result<bool, String> {
         let snap = self
             .render_state
             .update(&self.term)
@@ -440,13 +1148,23 @@ impl VtEngine {
                     .row_iter
                     .update(&snap)
                     .map_err(|e| format!("ghostty rows.update failed: {e}"))?;
+                let mut y = 0u32;
                 while let Some(row) = ri.next() {
                     new_rows.push(Arc::new(extract_row(
                         row,
                         &mut self.cell_iter,
                         cols,
                         &mut self.grapheme_scratch,
+                        &self.term,
+                        PointSpace::Active,
+                        y,
+                        true,
+                        &self.osc8_observer,
+                        &mut self.hyperlinks,
+                        &mut self.uri_scratch,
+                        Some(out_events),
                     )?));
+                    y += 1;
                 }
             }
             while new_rows.len() < row_count {
@@ -467,8 +1185,20 @@ impl VtEngine {
             let mut y = 0usize;
             while let Some(row) = ri.next() {
                 if y < self.grid.rows_data.len() {
-                    let extracted =
-                        extract_row(row, &mut self.cell_iter, cols, &mut self.grapheme_scratch)?;
+                    let extracted = extract_row(
+                        row,
+                        &mut self.cell_iter,
+                        cols,
+                        &mut self.grapheme_scratch,
+                        &self.term,
+                        PointSpace::Active,
+                        y as u32,
+                        true,
+                        &self.osc8_observer,
+                        &mut self.hyperlinks,
+                        &mut self.uri_scratch,
+                        Some(out_events),
+                    )?;
                     if *self.grid.rows_data[y] != extracted {
                         self.grid.rows_data[y] = Arc::new(extracted);
                         self.grid.row_seq[y] = next_seq;
@@ -484,8 +1214,20 @@ impl VtEngine {
             while let Some((y, row)) = ri.next_dirty() {
                 let idx = usize::from(y);
                 if idx < self.grid.rows_data.len() {
-                    let extracted =
-                        extract_row(row, &mut self.cell_iter, cols, &mut self.grapheme_scratch)?;
+                    let extracted = extract_row(
+                        row,
+                        &mut self.cell_iter,
+                        cols,
+                        &mut self.grapheme_scratch,
+                        &self.term,
+                        PointSpace::Active,
+                        u32::from(y),
+                        true,
+                        &self.osc8_observer,
+                        &mut self.hyperlinks,
+                        &mut self.uri_scratch,
+                        Some(out_events),
+                    )?;
                     self.grid.rows_data[idx] = Arc::new(extracted);
                     self.grid.row_seq[idx] = next_seq;
                 }
@@ -508,11 +1250,20 @@ impl VtEngine {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_row(
     row: &ghostty_vt::render::RowIteration<'_>,
     cell_iter: &mut CellIterator,
     cols: u16,
     grapheme_scratch: &mut String,
+    term: &Terminal,
+    point_space: PointSpace,
+    row_y: u32,
+    extract_hyperlinks: bool,
+    osc8_observer: &Osc8Observer,
+    hyperlinks: &mut HyperlinkTable,
+    uri_scratch: &mut Vec<u8>,
+    mut out_events: Option<&mut Vec<TerminalEvent>>,
 ) -> Result<GridRow, String> {
     let raw_row = row
         .raw_row()
@@ -521,6 +1272,7 @@ fn extract_row(
     if raw_row.is_wrapped().unwrap_or(false) {
         flags_bits |= RowFlags::WRAPPED;
     }
+    let row_has_links = extract_hyperlinks && raw_row.has_hyperlink().unwrap_or(false);
 
     let target = usize::from(cols);
     let mut cells = Vec::with_capacity(target);
@@ -528,6 +1280,7 @@ fn extract_row(
         .update(row)
         .map_err(|e| format!("ghostty cells.update failed: {e}"))?;
 
+    let mut col_x = 0u16;
     while let Some(cell) = ci.next() {
         let raw = cell
             .raw_cell()
@@ -548,6 +1301,14 @@ fn extract_row(
         } else {
             CellStyle::default()
         };
+
+        if row_has_links && raw.has_hyperlink().unwrap_or(false) {
+            if let Some(uri) = read_cell_hyperlink_uri(term, point_space, col_x, row_y, uri_scratch)
+            {
+                let id_param = osc8_observer.id_param_for(&uri);
+                style.hyperlink_id = hyperlinks.intern(uri, id_param, out_events.as_deref_mut());
+            }
+        }
 
         let tag = raw.content_tag().unwrap_or(CellContentTag::Codepoint);
         let content = match tag {
@@ -598,6 +1359,7 @@ fn extract_row(
             width,
             style,
         });
+        col_x = col_x.saturating_add(1);
     }
 
     while cells.len() < target {
@@ -609,6 +1371,112 @@ fn extract_row(
         flags: RowFlags(flags_bits),
         cells,
     })
+}
+
+fn read_cell_hyperlink_uri(
+    term: &Terminal,
+    space: PointSpace,
+    x: u16,
+    y: u32,
+    buf: &mut Vec<u8>,
+) -> Option<String> {
+    let coord = PointCoordinate { x, y };
+    let point = match space {
+        PointSpace::Active => Point::Active(coord),
+        PointSpace::Viewport => Point::Viewport(coord),
+        PointSpace::Screen => Point::Screen(coord),
+        PointSpace::History => Point::History(coord),
+    };
+    let gref = term.grid_ref(point).ok()?;
+    if buf.len() < 256 {
+        buf.resize(256, 0);
+    }
+    let len = match gref.hyperlink_uri(buf) {
+        Ok(0) => return None,
+        Ok(n) => n,
+        Err(ghostty_vt::Error::OutOfSpace { required }) => {
+            if required > MAX_HYPERLINK_URI_LEN * 4 {
+                return None;
+            }
+            buf.resize(required, 0);
+            match gref.hyperlink_uri(buf) {
+                Ok(n) if n > 0 => n,
+                _ => return None,
+            }
+        }
+        Err(_) => return None,
+    };
+    let raw = std::str::from_utf8(&buf[..len]).ok()?;
+    Some(truncate_utf8(raw, MAX_HYPERLINK_URI_LEN))
+}
+
+fn map_clipboard_location(loc: ClipboardLocation) -> ClipboardTarget {
+    match loc {
+        ClipboardLocation::Standard => ClipboardTarget::Clipboard,
+        ClipboardLocation::Primary => ClipboardTarget::Primary,
+        ClipboardLocation::Selection => ClipboardTarget::Secondary,
+    }
+}
+
+fn extract_clipboard_payload(contents: &[ghostty_vt::terminal::ClipboardContent]) -> Vec<u8> {
+    if contents.is_empty() {
+        return Vec::new();
+    }
+    if let Some(item) = contents
+        .iter()
+        .find(|c| c.mime.eq_ignore_ascii_case("text/plain;charset=utf-8"))
+        .or_else(|| {
+            contents
+                .iter()
+                .find(|c| c.mime.eq_ignore_ascii_case("text/plain"))
+        })
+        .or_else(|| contents.first())
+    {
+        return item.data.clone();
+    }
+    Vec::new()
+}
+
+fn map_progress_state(state: GhosttyProgressState) -> ProgressState {
+    match state {
+        GhosttyProgressState::Remove => ProgressState::Hidden,
+        GhosttyProgressState::Set => ProgressState::Normal,
+        GhosttyProgressState::Error => ProgressState::Error,
+        GhosttyProgressState::Indeterminate => ProgressState::Indeterminate,
+        GhosttyProgressState::Pause => ProgressState::Paused,
+    }
+}
+
+fn extract_mouse_mode(term: &Terminal) -> (MouseTrackingMode, bool) {
+    let m = |mode: TermMode| term.mode(mode).unwrap_or(false);
+    let tracking = if m(TermMode::ANY_MOUSE) {
+        MouseTrackingMode::AnyEvent
+    } else if m(TermMode::BUTTON_MOUSE) {
+        MouseTrackingMode::ButtonEvent
+    } else if m(TermMode::X10_MOUSE) || m(TermMode::NORMAL_MOUSE) {
+        MouseTrackingMode::X10
+    } else {
+        MouseTrackingMode::Off
+    };
+    let sgr = m(TermMode::SGR_MOUSE);
+    (tracking, sgr)
+}
+
+fn map_mouse_button(button: MouseButton) -> Option<GhosttyMouseButton> {
+    match button {
+        MouseButton::None => None,
+        MouseButton::Left => Some(GhosttyMouseButton::Left),
+        MouseButton::Middle => Some(GhosttyMouseButton::Middle),
+        MouseButton::Right => Some(GhosttyMouseButton::Right),
+        MouseButton::Extra(0) => Some(GhosttyMouseButton::Four),
+        MouseButton::Extra(1) => Some(GhosttyMouseButton::Five),
+        MouseButton::Extra(2) => Some(GhosttyMouseButton::Six),
+        MouseButton::Extra(3) => Some(GhosttyMouseButton::Seven),
+        MouseButton::Extra(4) => Some(GhosttyMouseButton::Eight),
+        MouseButton::Extra(5) => Some(GhosttyMouseButton::Nine),
+        MouseButton::Extra(6) => Some(GhosttyMouseButton::Ten),
+        MouseButton::Extra(_) => Some(GhosttyMouseButton::Eleven),
+    }
 }
 
 fn map_style(st: ghostty_vt::style::Style) -> CellStyle {

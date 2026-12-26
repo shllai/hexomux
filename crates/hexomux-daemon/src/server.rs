@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hexomux_proto::{
     bind_unix_listener, validate_grid_dims, Capabilities, ErrorCode, FragmentReassembler, Frame,
     FrameHeader, Incarnation, Message, ProtocolError, SubscribeFlags, SubscriptionPriority,
-    TerminalId, TerminalInfo, TerminalRef, TerminalState, WaitStatus,
+    TerminalId, TerminalInfo, TerminalModes, TerminalRef, TerminalState, WaitStatus,
     DEFAULT_MAX_FRAME_PAYLOAD_LEN, FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD_LEN, MAX_PASTE_LEN,
     MIN_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION_V1,
 };
@@ -18,15 +18,13 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::manifest::{split_labels_from_env, Manifest, TerminalDescriptor};
-use crate::shard::{ShardPool, SpawnSpec, StateChangeEvent, TerminalCmd, TerminalHandle};
+use crate::shard::{
+    ScrollbackLimits, SequencedTerminalEvent, ShardPool, SpawnSpec, StateChangeEvent, TerminalCmd,
+    TerminalHandle,
+};
 
-/// Capabilities advertised by `hexomuxd` in v1 (scrollback & ordered events reserved for SHL-83).
-pub const SERVER_CAPABILITIES: Capabilities = Capabilities(
-    Capabilities::FRAGMENTATION.0
-        | Capabilities::SYNCHRONIZED_OUTPUT.0
-        | Capabilities::PRIORITY_SCHEDULING.0
-        | Capabilities::KITTY_KEYBOARD.0,
-);
+/// Capabilities advertised by `hexomuxd` in Wire Protocol v1.
+pub const SERVER_CAPABILITIES: Capabilities = Capabilities::ALL_V1;
 
 /// Configuration for running a standalone `hexomuxd` daemon instance.
 #[derive(Debug, Clone)]
@@ -36,6 +34,7 @@ pub struct DaemonConfig {
     pub max_frame_payload_len: u32,
     pub default_fps: u16,
     pub num_shards: usize,
+    pub scrollback_limits: ScrollbackLimits,
 }
 
 impl DaemonConfig {
@@ -49,6 +48,7 @@ impl DaemonConfig {
             max_frame_payload_len: DEFAULT_MAX_FRAME_PAYLOAD_LEN,
             default_fps: 60,
             num_shards: default_shards,
+            scrollback_limits: ScrollbackLimits::default(),
         }
     }
 }
@@ -195,7 +195,7 @@ async fn init_daemon(
         None => Manifest::default(),
     };
 
-    let shards = ShardPool::new(config.num_shards)?;
+    let shards = ShardPool::with_scrollback_limits(config.num_shards, config.scrollback_limits)?;
 
     let std_listener = bind_unix_listener(&config.socket_path)
         .map_err(|err| io::Error::other(format!("failed to bind Unix socket: {err}")))?;
@@ -423,7 +423,6 @@ async fn send_handshake_error(
     .await;
 }
 
-#[derive(Clone)]
 struct ClientSub {
     handle: Arc<TerminalHandle>,
     incarnation: Incarnation,
@@ -434,6 +433,64 @@ struct ClientSub {
     last_sent_at: Instant,
     force_snapshot: bool,
     last_grid_gen: u64,
+    event_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for ClientSub {
+    fn drop(&mut self) {
+        if let Some(task) = self.event_task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Apply clean capability-downgrade masking to outbound grid frames so clients that did not
+/// negotiate `CAP_EVENTS_HYPERLINKS`, `CAP_KITTY_KEYBOARD`, or `CAP_SYNCHRONIZED_OUTPUT` never
+/// observe unnegotiated cell hyperlink IDs or capability-gated mode flags.
+fn downgrade_grid_message(msg: &mut Message, negotiated_caps: Capabilities) {
+    let allow_links = negotiated_caps.contains(Capabilities::EVENTS_HYPERLINKS);
+    let allow_kitty = negotiated_caps.contains(Capabilities::KITTY_KEYBOARD);
+    let allow_sync = negotiated_caps.contains(Capabilities::SYNCHRONIZED_OUTPUT);
+    if allow_links && allow_kitty && allow_sync {
+        return;
+    }
+    match msg {
+        Message::GridSnapshot {
+            modes, rows_data, ..
+        } => {
+            if !allow_kitty {
+                modes.0 &= !TerminalModes::KITTY_KEYBOARD_ACTIVE;
+            }
+            if !allow_sync {
+                modes.0 &= !TerminalModes::SYNCHRONIZED_OUTPUT;
+            }
+            if !allow_links {
+                for row in rows_data {
+                    for cell in &mut row.cells {
+                        cell.style.hyperlink_id = 0;
+                    }
+                }
+            }
+        }
+        Message::GridUpdate {
+            modes, dirty_rows, ..
+        } => {
+            if !allow_kitty {
+                modes.0 &= !TerminalModes::KITTY_KEYBOARD_ACTIVE;
+            }
+            if !allow_sync {
+                modes.0 &= !TerminalModes::SYNCHRONIZED_OUTPUT;
+            }
+            if !allow_links {
+                for dr in dirty_rows {
+                    for cell in &mut dr.row.cells {
+                        cell.style.hyperlink_id = 0;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
@@ -653,6 +710,20 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
             }
         };
 
+        if frame.header.flags.is_fragmented()
+            && !negotiated_caps.contains(Capabilities::FRAGMENTATION)
+        {
+            send_err(
+                &ctrl_tx,
+                frame.header.request_id,
+                ErrorCode::CapabilityNotNegotiated,
+                None,
+                "fragmented wire frames require CAP_FRAGMENTATION, which was not negotiated".into(),
+            )
+            .await;
+            continue;
+        }
+
         let reassembled = match in_reassembler.push(frame) {
             Ok(Some(r)) => r,
             Ok(None) => continue,
@@ -676,7 +747,7 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
             Err(err) => {
                 let _ = ctrl_tx
                     .send((
-                        0,
+                        reassembled.request_id,
                         Message::Error {
                             code: ErrorCode::InvalidFrame,
                             terminal_ref: None,
@@ -697,6 +768,7 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
             &subs,
             &wake_writer,
             &ctrl_tx,
+            &client_closed,
         )
         .await;
     }
@@ -704,7 +776,10 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
     // Release interactive ownership & observer registrations on disconnect (clean or abrupt)
     let subscribed_handles: Vec<Arc<TerminalHandle>> = {
         let mut guard = subs.lock().unwrap_or_else(|e| e.into_inner());
-        guard.drain().map(|(_, sub)| sub.handle).collect()
+        guard
+            .drain()
+            .map(|(_, sub)| Arc::clone(&sub.handle))
+            .collect()
     };
     for handle in subscribed_handles {
         let _ = handle
@@ -712,10 +787,10 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
             .await;
     }
 
-    client_closed.store(true, Ordering::SeqCst);
-    wake_writer.notify_one();
     ev_task.abort();
     drop(ctrl_tx);
+    client_closed.store(true, Ordering::SeqCst);
+    wake_writer.notify_one();
     let _ = writer_task.await;
 }
 
@@ -802,7 +877,10 @@ async fn writer_loop(
                     continue;
                 }
 
-                if let Some((seq, msg)) = grid.frame_for_subscriber(cur_ref, base_seq, force_snap) {
+                if let Some((seq, mut msg)) =
+                    grid.frame_for_subscriber(cur_ref, base_seq, force_snap)
+                {
+                    downgrade_grid_message(&mut msg, negotiated_caps);
                     let gen = *sub.handle.subscribe_grid().borrow();
                     due_frames.push((sub.priority, tid, seq, cur_ref.incarnation, gen, msg));
                 }
@@ -870,6 +948,24 @@ async fn writer_loop(
             _ = wake_writer.notified() => {}
             _ = grid_wake.notified() => {}
             _ = tokio::time::sleep(next_wake) => {}
+        }
+    }
+
+    // Drain any final queued control/error frames (e.g. InvalidFrame before closing the connection)
+    while let Ok((req_id, msg)) = ctrl_rx.try_recv() {
+        if send_message_interleaved(
+            &mut writer,
+            req_id,
+            &msg,
+            &mut ctrl_rx,
+            max_frame_payload,
+            allow_fragmentation,
+            &stream_id_gen,
+        )
+        .await
+        .is_err()
+        {
+            break;
         }
     }
 }
@@ -951,6 +1047,7 @@ async fn handle_request(
     subs: &Arc<Mutex<HashMap<TerminalId, ClientSub>>>,
     wake_writer: &Arc<Notify>,
     ctrl_tx: &mpsc::Sender<(u32, Message)>,
+    client_closed: &Arc<AtomicBool>,
 ) {
     // Enforce capability gating strictly per Protocol v1 Section 6
     let req_cap = msg.required_capability();
@@ -1522,11 +1619,59 @@ async fn handle_request(
             };
             let grid = handle.grid_snapshot();
             let initial_snap = if flags.requests_snapshot() {
-                Some((grid.frame_seq, grid.snapshot_message(tref)))
+                let mut snap = grid.snapshot_message(tref);
+                downgrade_grid_message(&mut snap, negotiated_caps);
+                Some((grid.frame_seq, snap))
             } else {
                 None
             };
             let gen = *handle.subscribe_grid().borrow();
+
+            // Subscribe to the separate ordered one-shot event channel BEFORE sending
+            // SubscribeResponse so no post-subscribe events are missed and zero historical
+            // one-shot side effects are replayed.
+            let event_task = if flags.includes_events() {
+                let mut ev_rx = handle.subscribe_events();
+                let ev_tx = ctrl_tx.clone();
+                let ev_closed = Arc::clone(client_closed);
+                Some(tokio::spawn(async move {
+                    loop {
+                        match ev_rx.recv().await {
+                            Ok(SequencedTerminalEvent {
+                                terminal_ref,
+                                event_seq,
+                                event,
+                            }) => {
+                                if ev_closed.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let req_cap = event.required_capability();
+                                if !req_cap.is_empty() && !negotiated_caps.contains(req_cap) {
+                                    continue;
+                                }
+                                if ev_tx
+                                    .send((
+                                        0,
+                                        Message::TerminalEvent {
+                                            terminal_ref,
+                                            event_seq,
+                                            event,
+                                        },
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }))
+            } else {
+                None
+            };
 
             {
                 let mut s_guard = subs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1542,6 +1687,7 @@ async fn handle_request(
                         last_sent_at: Instant::now(),
                         force_snapshot: initial_snap.is_none(),
                         last_grid_gen: gen,
+                        event_task,
                     },
                 );
             }
@@ -1607,7 +1753,8 @@ async fn handle_request(
 
             let grid = handle.grid_snapshot();
             let seq = grid.frame_seq;
-            let snap = grid.snapshot_message(cur_ref);
+            let mut snap = grid.snapshot_message(cur_ref);
+            downgrade_grid_message(&mut snap, negotiated_caps);
 
             {
                 let mut s_guard = subs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1724,6 +1871,7 @@ async fn handle_request(
             modifiers,
             event_kind,
         } => {
+            let allow_kitty_keyboard = negotiated_caps.contains(Capabilities::KITTY_KEYBOARD);
             dispatch_input_cmd(request_id, terminal_ref, state, ctrl_tx, |reply| {
                 TerminalCmd::InputKey {
                     client_id,
@@ -1731,10 +1879,102 @@ async fn handle_request(
                     key,
                     modifiers,
                     event_kind,
+                    allow_kitty_keyboard,
                     reply,
                 }
             })
             .await;
+        }
+
+        Message::InputMouse {
+            terminal_ref,
+            kind,
+            button,
+            col,
+            row,
+            modifiers,
+        } => {
+            dispatch_input_cmd(request_id, terminal_ref, state, ctrl_tx, |reply| {
+                TerminalCmd::InputMouse {
+                    client_id,
+                    expected_inc: terminal_ref.incarnation,
+                    kind,
+                    button,
+                    col,
+                    row,
+                    modifiers,
+                    reply,
+                }
+            })
+            .await;
+        }
+
+        Message::InputFocus {
+            terminal_ref,
+            focused,
+        } => {
+            dispatch_input_cmd(request_id, terminal_ref, state, ctrl_tx, |reply| {
+                TerminalCmd::InputFocus {
+                    client_id,
+                    expected_inc: terminal_ref.incarnation,
+                    focused,
+                    reply,
+                }
+            })
+            .await;
+        }
+
+        Message::ScrollbackGet {
+            terminal_ref,
+            anchor,
+            limit,
+        } => {
+            let Some(handle) = state.get_terminal(terminal_ref.terminal_id) else {
+                send_err(
+                    ctrl_tx,
+                    request_id,
+                    ErrorCode::TerminalNotFound,
+                    Some(terminal_ref),
+                    format!("terminal {} not found", terminal_ref.terminal_id.0),
+                )
+                .await;
+                return;
+            };
+
+            let include_hyperlinks = negotiated_caps.contains(Capabilities::EVENTS_HYPERLINKS);
+            let (tx, rx) = oneshot::channel();
+            if let Err((code, detail)) = handle
+                .send_cmd(TerminalCmd::ScrollbackGet {
+                    expected_inc: terminal_ref.incarnation,
+                    anchor,
+                    limit,
+                    include_hyperlinks,
+                    reply: tx,
+                })
+                .await
+            {
+                send_err(ctrl_tx, request_id, code, Some(terminal_ref), detail).await;
+                return;
+            }
+
+            match rx.await {
+                Ok(Ok(page)) => {
+                    let _ = ctrl_tx.send((request_id, page)).await;
+                }
+                Ok(Err((code, detail))) => {
+                    send_err(ctrl_tx, request_id, code, Some(terminal_ref), detail).await;
+                }
+                Err(_) => {
+                    send_err(
+                        ctrl_tx,
+                        request_id,
+                        ErrorCode::TerminalNotFound,
+                        Some(terminal_ref),
+                        format!("terminal {} closed", terminal_ref.terminal_id.0),
+                    )
+                    .await;
+                }
+            }
         }
 
         Message::Resize {

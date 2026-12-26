@@ -1,12 +1,19 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
+use std::time::{Duration, Instant};
 
 use hexomux_proto::{
-    CellAttrs, CellContent, CellWidth, Color, CursorShape, KeyCode, KeyEventKind, Message,
-    Modifiers, ScreenKind, TerminalModes, TerminalRef,
+    connect_unix_stream, Capabilities, CellAttrs, CellContent, CellWidth, ClipboardTarget, Color,
+    CursorShape, ErrorCode, FramedConn, GridRow, Incarnation, KeyCode, KeyEventKind, Message,
+    Modifiers, MouseButton, MouseEventKind, MouseTrackingMode, ProgressState, ScreenKind,
+    ScrollbackAnchor, SubscribeFlags, SubscriptionPriority, TerminalEvent, TerminalId,
+    TerminalModes, TerminalRef, DEFAULT_MAX_FRAME_PAYLOAD_LEN, MAX_PASTE_LEN,
+    MIN_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION_V1,
 };
 
 use crate::manifest::{split_labels_from_env, Manifest, TerminalDescriptor};
+use crate::server::{spawn_daemon, DaemonConfig};
+use crate::shard::ScrollbackLimits;
 use crate::vt::VtEngine;
 
 #[test]
@@ -173,13 +180,18 @@ fn vt_engine_key_encoding_and_bracketed_paste_sanitization() {
     let mut vt = VtEngine::new(80, 24).unwrap();
     // Normal mode Up arrow -> ESC [ A
     let up = vt
-        .encode_key(KeyCode::Up, Modifiers::NONE, KeyEventKind::Press)
+        .encode_key(KeyCode::Up, Modifiers::NONE, KeyEventKind::Press, true)
         .unwrap();
     assert_eq!(up, b"\x1b[A");
 
     // Modified arrows
     let ctrl_up = vt
-        .encode_key(KeyCode::Up, Modifiers(Modifiers::CTRL), KeyEventKind::Press)
+        .encode_key(
+            KeyCode::Up,
+            Modifiers(Modifiers::CTRL),
+            KeyEventKind::Press,
+            true,
+        )
         .unwrap();
     assert_eq!(ctrl_up, b"\x1b[1;5A");
     let shift_right = vt
@@ -187,6 +199,7 @@ fn vt_engine_key_encoding_and_bracketed_paste_sanitization() {
             KeyCode::Right,
             Modifiers(Modifiers::SHIFT),
             KeyEventKind::Press,
+            true,
         )
         .unwrap();
     assert_eq!(shift_right, b"\x1b[1;2C");
@@ -195,6 +208,7 @@ fn vt_engine_key_encoding_and_bracketed_paste_sanitization() {
             KeyCode::Left,
             Modifiers(Modifiers::ALT),
             KeyEventKind::Press,
+            true,
         )
         .unwrap();
     assert_eq!(alt_left, b"\x1b[1;3D");
@@ -204,7 +218,8 @@ fn vt_engine_key_encoding_and_bracketed_paste_sanitization() {
         vt.encode_key(
             KeyCode::Char('c'),
             Modifiers(Modifiers::CTRL),
-            KeyEventKind::Press
+            KeyEventKind::Press,
+            true,
         )
         .unwrap(),
         b"\x03"
@@ -213,7 +228,8 @@ fn vt_engine_key_encoding_and_bracketed_paste_sanitization() {
         vt.encode_key(
             KeyCode::Char('d'),
             Modifiers(Modifiers::CTRL),
-            KeyEventKind::Press
+            KeyEventKind::Press,
+            true,
         )
         .unwrap(),
         b"\x04"
@@ -222,7 +238,8 @@ fn vt_engine_key_encoding_and_bracketed_paste_sanitization() {
         vt.encode_key(
             KeyCode::Char('x'),
             Modifiers(Modifiers::ALT),
-            KeyEventKind::Press
+            KeyEventKind::Press,
+            true,
         )
         .unwrap(),
         b"\x1bx"
@@ -231,7 +248,8 @@ fn vt_engine_key_encoding_and_bracketed_paste_sanitization() {
         vt.encode_key(
             KeyCode::Char('x'),
             Modifiers(Modifiers::META),
-            KeyEventKind::Press
+            KeyEventKind::Press,
+            true,
         )
         .unwrap(),
         b"\x1bx"
@@ -240,7 +258,8 @@ fn vt_engine_key_encoding_and_bracketed_paste_sanitization() {
         vt.encode_key(
             KeyCode::Char('a'),
             Modifiers(Modifiers::CTRL | Modifiers::ALT),
-            KeyEventKind::Press
+            KeyEventKind::Press,
+            true,
         )
         .unwrap(),
         b"\x1b\x01"
@@ -251,7 +270,8 @@ fn vt_engine_key_encoding_and_bracketed_paste_sanitization() {
         vt.encode_key(
             KeyCode::Tab,
             Modifiers(Modifiers::SHIFT),
-            KeyEventKind::Press
+            KeyEventKind::Press,
+            true,
         )
         .unwrap(),
         b"\x1b[Z"
@@ -259,67 +279,92 @@ fn vt_engine_key_encoding_and_bracketed_paste_sanitization() {
 
     // Special keys & function keys
     assert_eq!(
-        vt.encode_key(KeyCode::Enter, Modifiers::NONE, KeyEventKind::Press)
+        vt.encode_key(KeyCode::Enter, Modifiers::NONE, KeyEventKind::Press, true)
             .unwrap(),
         b"\r"
     );
     assert_eq!(
-        vt.encode_key(KeyCode::Escape, Modifiers::NONE, KeyEventKind::Press)
+        vt.encode_key(KeyCode::Escape, Modifiers::NONE, KeyEventKind::Press, true)
             .unwrap(),
         b"\x1b"
     );
     assert_eq!(
-        vt.encode_key(KeyCode::Backspace, Modifiers::NONE, KeyEventKind::Press)
-            .unwrap(),
+        vt.encode_key(
+            KeyCode::Backspace,
+            Modifiers::NONE,
+            KeyEventKind::Press,
+            true
+        )
+        .unwrap(),
         b"\x7f"
     );
     assert_eq!(
-        vt.encode_key(KeyCode::Delete, Modifiers::NONE, KeyEventKind::Press)
+        vt.encode_key(KeyCode::Delete, Modifiers::NONE, KeyEventKind::Press, true)
             .unwrap(),
         b"\x1b[3~"
     );
     assert_eq!(
-        vt.encode_key(KeyCode::F(1), Modifiers::NONE, KeyEventKind::Press)
+        vt.encode_key(KeyCode::F(1), Modifiers::NONE, KeyEventKind::Press, true)
             .unwrap(),
         b"\x1bOP"
     );
     assert_eq!(
-        vt.encode_key(KeyCode::F(12), Modifiers::NONE, KeyEventKind::Press)
+        vt.encode_key(KeyCode::F(12), Modifiers::NONE, KeyEventKind::Press, true)
             .unwrap(),
         b"\x1b[24~"
     );
 
     // Shifted ASCII & multi-byte UTF-8 chars
     assert_eq!(
-        vt.encode_key(KeyCode::Char('A'), Modifiers::NONE, KeyEventKind::Press)
-            .unwrap(),
+        vt.encode_key(
+            KeyCode::Char('A'),
+            Modifiers::NONE,
+            KeyEventKind::Press,
+            true
+        )
+        .unwrap(),
         b"A"
     );
     assert_eq!(
-        vt.encode_key(KeyCode::Char('!'), Modifiers::NONE, KeyEventKind::Press)
-            .unwrap(),
+        vt.encode_key(
+            KeyCode::Char('!'),
+            Modifiers::NONE,
+            KeyEventKind::Press,
+            true
+        )
+        .unwrap(),
         b"!"
     );
     assert_eq!(
-        vt.encode_key(KeyCode::Char('漢'), Modifiers::NONE, KeyEventKind::Press)
-            .unwrap(),
+        vt.encode_key(
+            KeyCode::Char('漢'),
+            Modifiers::NONE,
+            KeyEventKind::Press,
+            true
+        )
+        .unwrap(),
         "漢".as_bytes()
     );
 
     // Release events are suppressed when Kitty keyboard protocol is inactive
     assert!(vt
-        .encode_key(KeyCode::Char('a'), Modifiers::NONE, KeyEventKind::Release)
+        .encode_key(
+            KeyCode::Char('a'),
+            Modifiers::NONE,
+            KeyEventKind::Release,
+            true
+        )
         .unwrap()
         .is_empty());
     assert!(vt
-        .encode_key(KeyCode::Up, Modifiers::NONE, KeyEventKind::Release)
+        .encode_key(KeyCode::Up, Modifiers::NONE, KeyEventKind::Release, true)
         .unwrap()
         .is_empty());
 
     // Application cursor keys (DECCKM) -> ESC O A
     vt.feed(b"\x1b[?1h").unwrap();
     let app_up = vt
-        .encode_key(KeyCode::Up, Modifiers::NONE, KeyEventKind::Press)
+        .encode_key(KeyCode::Up, Modifiers::NONE, KeyEventKind::Press, true)
         .unwrap();
     assert_eq!(app_up, b"\x1bOA");
 
@@ -330,4 +375,1199 @@ fn vt_engine_key_encoding_and_bracketed_paste_sanitization() {
     vt.feed(b"\x1b[?2004h").unwrap();
     let pasted = vt.format_paste(b"hello\x1b[201~evil\x1b[200~nested");
     assert_eq!(pasted, b"\x1b[200~helloevilnested\x1b[201~");
+}
+
+fn row_plain_text(row: &GridRow) -> String {
+    let mut s = String::new();
+    for cell in &row.cells {
+        if matches!(cell.width, CellWidth::SpacerTail | CellWidth::SpacerHead) {
+            continue;
+        }
+        match &cell.content {
+            CellContent::Empty => s.push(' '),
+            CellContent::Char(ch) => s.push(*ch),
+            CellContent::Grapheme(g) => s.push_str(g),
+        }
+    }
+    s.trim_end().to_owned()
+}
+
+#[test]
+fn vt_scrollback_stable_anchors_live_output_unicode_wrap_alt_screen_and_reflow() {
+    let mut vt = VtEngine::new(20, 5).unwrap();
+    let tref = TerminalRef::new(42, 1);
+
+    // Emit 35 lines including wide CJK, emoji grapheme, and soft-wrapped long line
+    for i in 0..30 {
+        vt.feed(format!("LINE-{i:03}\r\n").as_bytes()).unwrap();
+    }
+    vt.feed("WRAP-0123456789ABCDEFGH\r\n".as_bytes()).unwrap();
+    vt.feed("UNI: 漢字 e\u{0301} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\r\n".as_bytes())
+        .unwrap();
+    for i in 30..35 {
+        vt.feed(format!("TAIL-{i:03}\r\n").as_bytes()).unwrap();
+    }
+
+    let seq_before_query = vt.grid().frame_seq;
+    let total_expected = vt.grid().scrollback_lines;
+    assert!(
+        total_expected >= 30,
+        "expected >= 30 scrollback lines, got {total_expected}"
+    );
+
+    // Page 1: newest 8 scrollback rows from bottom
+    let page1 = vt
+        .query_scrollback(tref, ScrollbackAnchor::OffsetFromBottom(0), 8, true)
+        .unwrap();
+    // Querying scrollback MUST NEVER bump frame_seq or dirty the live viewport!
+    assert_eq!(vt.grid().frame_seq, seq_before_query);
+
+    let (epoch1, first_id1, rows1) = match page1 {
+        Message::ScrollbackPage {
+            total_lines,
+            offset_from_bottom,
+            history_epoch,
+            earliest_line_id,
+            first_line_id,
+            flags,
+            cols,
+            rows,
+            ..
+        } => {
+            assert_eq!(total_lines, total_expected);
+            assert_eq!(offset_from_bottom, 0);
+            assert_eq!(cols, 20);
+            assert_eq!(earliest_line_id, 1);
+            assert_eq!(rows.len(), 8);
+            assert!(flags.has_more_older());
+            assert!(!flags.is_alt_screen_active());
+            (history_epoch, first_line_id, rows)
+        }
+        other => panic!("expected ScrollbackPage, got {other:?}"),
+    };
+
+    // Now stream 12 MORE live lines into scrollback while client holds `first_id1`!
+    for i in 100..112 {
+        vt.feed(format!("LIVE-{i:03}\r\n").as_bytes()).unwrap();
+    }
+    assert_eq!(vt.grid().scrollback_lines, total_expected + 12);
+
+    // Page 2 using stable anchor `BeforeLineId(first_id1)`: MUST return exact contiguous preceding
+    // 8 rows with ZERO duplicates and ZERO gaps despite the 12 new live lines!
+    let page2 = vt
+        .query_scrollback(tref, ScrollbackAnchor::BeforeLineId(first_id1), 8, true)
+        .unwrap();
+    let (first_id2, rows2) = match page2 {
+        Message::ScrollbackPage {
+            history_epoch,
+            first_line_id,
+            rows,
+            flags,
+            ..
+        } => {
+            assert_eq!(history_epoch, epoch1);
+            assert_eq!(rows.len(), 8);
+            assert_eq!(first_line_id + (rows.len() as u64), first_id1);
+            assert!(flags.has_more_older());
+            (first_line_id, rows)
+        }
+        other => panic!("expected ScrollbackPage, got {other:?}"),
+    };
+
+    // Verify full scrollback contains wrapped row flag, wide CJK, and emoji grapheme cleanly
+    let all_page = vt
+        .query_scrollback(tref, ScrollbackAnchor::FromLineId(1), 512, true)
+        .unwrap();
+    let all_rows = match all_page {
+        Message::ScrollbackPage {
+            rows,
+            first_line_id,
+            ..
+        } => {
+            assert_eq!(first_line_id, 1);
+            rows
+        }
+        other => panic!("expected ScrollbackPage, got {other:?}"),
+    };
+    assert_eq!(
+        all_rows.len(),
+        usize::try_from(vt.grid().scrollback_lines).unwrap()
+    );
+
+    // Exact continuity check between page2 and page1
+    let idx2 = (first_id2 - 1) as usize;
+    let idx1 = (first_id1 - 1) as usize;
+    assert_eq!(idx2 + rows2.len(), idx1);
+    assert_eq!(rows2, all_rows[idx2..idx1]);
+    assert_eq!(rows1, all_rows[idx1..idx1 + rows1.len()]);
+
+    // Verify soft-wrapped row, wide CJK, and emoji grapheme in scrollback
+    assert!(all_rows
+        .iter()
+        .any(|r| r.flags.is_wrapped() && row_plain_text(r).starts_with("WRAP-0123456789ABCDE")));
+    let uni_row = all_rows
+        .iter()
+        .find(|r| row_plain_text(r).starts_with("UNI:"))
+        .expect("unicode row in scrollback");
+    assert_eq!(uni_row.cells[5].content, CellContent::Char('漢'));
+    assert_eq!(uni_row.cells[5].width, CellWidth::Wide);
+    assert_eq!(uni_row.cells[6].width, CellWidth::SpacerTail);
+    assert!(uni_row
+        .cells
+        .iter()
+        .any(|c| c.content == CellContent::Grapheme("e\u{0301}".into())));
+    assert!(uni_row.cells.iter().any(|c| c.content
+        == CellContent::Grapheme("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}".into())));
+
+    // Alternate screen: scrollback query returns 0 rows + ALT_SCREEN_ACTIVE, preserving primary!
+    vt.feed(b"\x1b[?1049h\x1b[HALT-ONLY").unwrap();
+    let alt_page = vt
+        .query_scrollback(tref, ScrollbackAnchor::OffsetFromBottom(0), 10, true)
+        .unwrap();
+    match alt_page {
+        Message::ScrollbackPage {
+            total_lines,
+            first_line_id,
+            flags,
+            rows,
+            ..
+        } => {
+            assert_eq!(total_lines, 0);
+            assert_eq!(first_line_id, 0);
+            assert!(rows.is_empty());
+            assert!(flags.is_alt_screen_active());
+        }
+        other => panic!("expected alt ScrollbackPage, got {other:?}"),
+    }
+
+    // Return to primary screen: primary scrollback + anchors are intact!
+    vt.feed(b"\x1b[?1049l").unwrap();
+    let restored_page = vt
+        .query_scrollback(tref, ScrollbackAnchor::BeforeLineId(first_id1), 8, true)
+        .unwrap();
+    match restored_page {
+        Message::ScrollbackPage {
+            history_epoch,
+            first_line_id,
+            rows,
+            flags,
+            ..
+        } => {
+            assert_eq!(history_epoch, epoch1);
+            assert_eq!(first_line_id, first_id2);
+            assert_eq!(rows, rows2);
+            assert!(!flags.is_alt_screen_active());
+        }
+        other => panic!("expected restored ScrollbackPage, got {other:?}"),
+    }
+
+    // Resize columns (20 -> 10): triggers reflow and increments history_epoch!
+    vt.resize(10, 5, 0, 0).unwrap();
+    let reflow_page = vt
+        .query_scrollback(tref, ScrollbackAnchor::OffsetFromBottom(0), 64, true)
+        .unwrap();
+    match reflow_page {
+        Message::ScrollbackPage {
+            history_epoch,
+            cols,
+            rows,
+            ..
+        } => {
+            assert!(
+                history_epoch > epoch1,
+                "reflow should increment history_epoch"
+            );
+            assert_eq!(cols, 10);
+            assert!(!rows.is_empty());
+            assert!(rows.iter().all(|r| r.cells.len() == 10));
+        }
+        other => panic!("expected reflowed ScrollbackPage, got {other:?}"),
+    }
+}
+
+#[test]
+fn vt_scrollback_bounded_truncation_metadata_and_evicted_anchor() {
+    // Small byte & line limit so libghostty-vt prunes oldest pages deterministically
+    let mut vt = VtEngine::with_scrollback_limits(40, 4, 32 * 1024, Some(40)).unwrap();
+    let tref = TerminalRef::new(99, 1);
+
+    // Emit enough lines to exceed multiple ghostty pages and trigger pruning
+    let mut burst = String::new();
+    for i in 0..3500 {
+        burst.push_str(&format!("HIST-LINE-{i:05}-PADDING-DATA-0123456789\r\n"));
+        if i % 250 == 249 {
+            vt.feed(burst.as_bytes()).unwrap();
+            burst.clear();
+        }
+    }
+    if !burst.is_empty() {
+        vt.feed(burst.as_bytes()).unwrap();
+    }
+
+    let page = vt
+        .query_scrollback(tref, ScrollbackAnchor::OffsetFromBottom(0), 16, true)
+        .unwrap();
+    let earliest = match page {
+        Message::ScrollbackPage {
+            earliest_line_id,
+            truncated_lines,
+            flags,
+            rows,
+            ..
+        } => {
+            assert!(
+                truncated_lines > 0,
+                "expected truncated_lines > 0 after exceeding scrollback bound"
+            );
+            assert!(
+                earliest_line_id > 1,
+                "expected earliest_line_id > 1, got {earliest_line_id}"
+            );
+            assert!(flags.is_history_truncated());
+            assert!(!flags.is_anchor_evicted());
+            assert!(!rows.is_empty());
+            earliest_line_id
+        }
+        other => panic!("expected ScrollbackPage, got {other:?}"),
+    };
+
+    // Querying an anchor strictly older than `earliest_line_id` reports ANCHOR_EVICTED explicitly!
+    let evicted_before = vt
+        .query_scrollback(tref, ScrollbackAnchor::BeforeLineId(1), 10, true)
+        .unwrap();
+    match evicted_before {
+        Message::ScrollbackPage {
+            flags,
+            rows,
+            first_line_id,
+            ..
+        } => {
+            assert!(flags.is_history_truncated());
+            assert!(flags.is_anchor_evicted());
+            assert!(rows.is_empty());
+            assert_eq!(first_line_id, 0);
+        }
+        other => panic!("expected evicted ScrollbackPage, got {other:?}"),
+    }
+
+    let evicted_from = vt
+        .query_scrollback(tref, ScrollbackAnchor::FromLineId(1), 10, true)
+        .unwrap();
+    match evicted_from {
+        Message::ScrollbackPage {
+            flags,
+            rows,
+            first_line_id,
+            ..
+        } => {
+            assert!(flags.is_history_truncated());
+            assert!(flags.is_anchor_evicted());
+            assert!(!rows.is_empty());
+            assert_eq!(first_line_id, earliest);
+        }
+        other => panic!("expected evicted FromLineId ScrollbackPage, got {other:?}"),
+    }
+}
+
+#[test]
+fn vt_ordered_events_bell_osc8_osc9_4_osc52_mouse_and_focus() {
+    let mut vt = VtEngine::new(40, 6).unwrap();
+    let tref = TerminalRef::new(7, 1);
+
+    // 1. Bell + OSC 9;4 progress states + OSC 52 clipboard (base64("hello") = "aGVsbG8=")
+    let out = vt
+        .feed(
+            concat!(
+                "\x07",
+                "\x1b]9;4;1;42\x07",
+                "\x1b]9;4;4;70\x07",
+                "\x1b]9;4;2;99\x07",
+                "\x1b]9;4;3;0\x07",
+                "\x1b]9;4;0;0\x07",
+                "\x1b]52;c;aGVsbG8=\x07",
+                "\x1b]52;p;cHJpbWFyeQ==\x07",
+                "\x1b]52;c;\x07",
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+    assert_eq!(
+        out.events,
+        vec![
+            TerminalEvent::Bell,
+            TerminalEvent::Progress {
+                state: ProgressState::Normal,
+                percent: 42,
+            },
+            TerminalEvent::Progress {
+                state: ProgressState::Paused,
+                percent: 70,
+            },
+            TerminalEvent::Progress {
+                state: ProgressState::Error,
+                percent: 99,
+            },
+            TerminalEvent::Progress {
+                state: ProgressState::Indeterminate,
+                percent: 0,
+            },
+            TerminalEvent::Progress {
+                state: ProgressState::Hidden,
+                percent: 0,
+            },
+            TerminalEvent::ClipboardSet {
+                target: ClipboardTarget::Clipboard,
+                data: b"hello".to_vec(),
+            },
+            TerminalEvent::ClipboardSet {
+                target: ClipboardTarget::Primary,
+                data: b"primary".to_vec(),
+            },
+            TerminalEvent::ClipboardSet {
+                target: ClipboardTarget::Clipboard,
+                data: Vec::new(),
+            },
+        ]
+    );
+
+    // 2. OSC 8 hyperlinks split across two feed() chunks (with id= param and without)
+    let out_a = vt.feed(b"\x1b]8;id=repo;https://github.com/").unwrap();
+    assert!(out_a.events.is_empty());
+    let out_b = vt
+        .feed(b"shllai/hexomux\x1b\\Click\x1b]8;;\x1b\\ plain\r\n")
+        .unwrap();
+    assert_eq!(
+        out_b.events,
+        vec![TerminalEvent::HyperlinkDefine {
+            hyperlink_id: 1,
+            uri: "https://github.com/shllai/hexomux".into(),
+            id_param: Some("repo".into()),
+        }]
+    );
+    // Cells 0..5 ("Click") carry hyperlink_id == 1; cell 6 ("p") has 0
+    for c in 0..5 {
+        assert_eq!(vt.grid().rows_data[0].cells[c].style.hyperlink_id, 1);
+    }
+    assert_eq!(vt.grid().rows_data[0].cells[6].style.hyperlink_id, 0);
+
+    // Scroll that hyperlinked line into scrollback and verify scrollback preserves hyperlink_id
+    // when include_hyperlinks = true and strips it to 0 when include_hyperlinks = false!
+    for _ in 0..8 {
+        vt.feed(b"spacer\r\n").unwrap();
+    }
+    let sb_with = vt
+        .query_scrollback(tref, ScrollbackAnchor::FromLineId(1), 4, true)
+        .unwrap();
+    if let Message::ScrollbackPage { rows, .. } = sb_with {
+        assert_eq!(rows[0].cells[0].style.hyperlink_id, 1);
+    } else {
+        panic!("expected ScrollbackPage");
+    }
+    let sb_without = vt
+        .query_scrollback(tref, ScrollbackAnchor::FromLineId(1), 4, false)
+        .unwrap();
+    if let Message::ScrollbackPage { rows, .. } = sb_without {
+        assert_eq!(rows[0].cells[0].style.hyperlink_id, 0);
+    } else {
+        panic!("expected ScrollbackPage");
+    }
+
+    // 3. OSC 52 clipboard read query (`?`) must NOT emit ClipboardSet or leak host clipboard
+    let q_out = vt.feed(b"\x1b]52;c;?\x07").unwrap();
+    assert!(q_out.events.is_empty());
+    assert!(q_out.pty_replies.is_empty());
+
+    // 4. MouseModeChanged events emitted strictly on transitions
+    let m1 = vt.feed(b"\x1b[?1002h\x1b[?1006h").unwrap();
+    assert_eq!(
+        m1.events,
+        vec![TerminalEvent::MouseModeChanged {
+            tracking: MouseTrackingMode::ButtonEvent,
+            sgr_encoding: true,
+        }]
+    );
+    // Re-sending same mode emits NO duplicate event
+    let m2 = vt.feed(b"\x1b[?1002h\x1b[?1006h").unwrap();
+    assert!(m2.events.is_empty());
+    // Disabling mouse reporting emits MouseModeChanged(Off)
+    let m3 = vt.feed(b"\x1b[?1002l\x1b[?1006l").unwrap();
+    assert_eq!(
+        m3.events,
+        vec![TerminalEvent::MouseModeChanged {
+            tracking: MouseTrackingMode::Off,
+            sgr_encoding: false,
+        }]
+    );
+}
+
+#[test]
+fn vt_kitty_keyboard_mouse_focus_and_large_paste() {
+    let mut vt = VtEngine::new(80, 24).unwrap();
+
+    // Mouse off -> produces 0 bytes
+    assert!(vt
+        .encode_mouse(
+            MouseEventKind::Press,
+            MouseButton::Left,
+            5,
+            3,
+            Modifiers::NONE
+        )
+        .unwrap()
+        .is_empty());
+
+    // Enable AnyEvent + SGR mouse (1003 + 1006)
+    vt.feed(b"\x1b[?1003h\x1b[?1006h").unwrap();
+    assert_eq!(
+        vt.encode_mouse(
+            MouseEventKind::Press,
+            MouseButton::Left,
+            5,
+            3,
+            Modifiers::NONE
+        )
+        .unwrap(),
+        b"\x1b[<0;6;4M"
+    );
+    assert_eq!(
+        vt.encode_mouse(
+            MouseEventKind::Release,
+            MouseButton::Left,
+            5,
+            3,
+            Modifiers::NONE
+        )
+        .unwrap(),
+        b"\x1b[<0;6;4m"
+    );
+    assert_eq!(
+        vt.encode_mouse(
+            MouseEventKind::ScrollUp,
+            MouseButton::None,
+            10,
+            2,
+            Modifiers::NONE
+        )
+        .unwrap(),
+        b"\x1b[<64;11;3M"
+    );
+    assert_eq!(
+        vt.encode_mouse(
+            MouseEventKind::Move,
+            MouseButton::None,
+            12,
+            7,
+            Modifiers::NONE
+        )
+        .unwrap(),
+        b"\x1b[<35;13;8M"
+    );
+
+    // Focus reporting off -> 0 PTY bytes, but FocusChanged event emitted on transition
+    let (b1, ev1) = vt.encode_focus(true);
+    assert!(b1.is_empty());
+    assert_eq!(ev1, Some(TerminalEvent::FocusChanged { focused: true }));
+    // Duplicate focus(true) -> no duplicate event
+    let (b2, ev2) = vt.encode_focus(true);
+    assert!(b2.is_empty());
+    assert_eq!(ev2, None);
+
+    // Enable DEC mode 1004 focus reporting -> emits CSI O / CSI I
+    vt.feed(b"\x1b[?1004h").unwrap();
+    let (b3, ev3) = vt.encode_focus(false);
+    assert_eq!(b3, b"\x1b[O");
+    assert_eq!(ev3, Some(TerminalEvent::FocusChanged { focused: false }));
+    let (b4, ev4) = vt.encode_focus(true);
+    assert_eq!(b4, b"\x1b[I");
+    assert_eq!(ev4, Some(TerminalEvent::FocusChanged { focused: true }));
+
+    // Kitty keyboard protocol: push flags 3 (disambiguate + report event types)
+    vt.feed(b"\x1b[>3u").unwrap();
+    assert_ne!(vt.grid().modes.0 & TerminalModes::KITTY_KEYBOARD_ACTIVE, 0);
+
+    // With CAP_KITTY_KEYBOARD negotiated (allow_kitty_keyboard = true)
+    assert_eq!(
+        vt.encode_key(KeyCode::Escape, Modifiers::NONE, KeyEventKind::Press, true)
+            .unwrap(),
+        b"\x1b[27u"
+    );
+    assert_eq!(
+        vt.encode_key(
+            KeyCode::Char('a'),
+            Modifiers(Modifiers::CTRL | Modifiers::SHIFT),
+            KeyEventKind::Press,
+            true,
+        )
+        .unwrap(),
+        b"\x1b[97;6u"
+    );
+    assert_eq!(
+        vt.encode_key(
+            KeyCode::Char('a'),
+            Modifiers::NONE,
+            KeyEventKind::Release,
+            true
+        )
+        .unwrap(),
+        b"\x1b[97;1:3u"
+    );
+
+    // Clean downgrade when CAP_KITTY_KEYBOARD was NOT negotiated (allow_kitty_keyboard = false)
+    assert_eq!(
+        vt.encode_key(KeyCode::Escape, Modifiers::NONE, KeyEventKind::Press, false)
+            .unwrap(),
+        b"\x1b"
+    );
+    assert_eq!(
+        vt.encode_key(
+            KeyCode::Char('c'),
+            Modifiers(Modifiers::CTRL),
+            KeyEventKind::Press,
+            false,
+        )
+        .unwrap(),
+        b"\x03"
+    );
+    assert!(vt
+        .encode_key(
+            KeyCode::Char('a'),
+            Modifiers::NONE,
+            KeyEventKind::Release,
+            false,
+        )
+        .unwrap()
+        .is_empty());
+
+    // Large 256 KiB bracketed paste with embedded breakout sequences sanitized
+    vt.feed(b"\x1b[?2004h").unwrap();
+    let mut big = vec![b'Z'; MAX_PASTE_LEN];
+    big[100..106].copy_from_slice(b"\x1b[201~");
+    big[50_000..50_006].copy_from_slice(b"\x1b[200~");
+    let framed = vt.format_paste(&big);
+    assert!(framed.starts_with(b"\x1b[200~"));
+    assert!(framed.ends_with(b"\x1b[201~"));
+    let inner = &framed[6..framed.len() - 6];
+    assert_eq!(inner.len(), MAX_PASTE_LEN - 12);
+    assert!(!inner
+        .windows(6)
+        .any(|w| w == b"\x1b[201~" || w == b"\x1b[200~"));
+}
+
+#[test]
+fn daemon_uds_resync_no_replay_and_capability_downgrade_matrix() {
+    let dir =
+        std::env::temp_dir().join(format!("hexomux-daemon-shl83-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("hexomux.sock");
+
+    let mut cfg = DaemonConfig::new(&sock);
+    cfg.default_fps = 120;
+    cfg.scrollback_limits = ScrollbackLimits {
+        max_bytes: 64 * 1024,
+        max_lines: Some(60),
+    };
+    let daemon = spawn_daemon(cfg).unwrap();
+
+    let connect_caps = |caps: Capabilities,
+                        max_frame: u32|
+     -> (FramedConn<std::os::unix::net::UnixStream>, Capabilities) {
+        let stream = connect_unix_stream(&sock).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut conn = FramedConn::new(stream);
+        conn.set_max_frame_payload(max_frame);
+        conn.send_message(
+            1,
+            &Message::Hello {
+                client_min_version: PROTOCOL_VERSION_V1,
+                client_max_version: PROTOCOL_VERSION_V1,
+                capabilities: caps,
+                max_frame_payload_len: max_frame,
+                client_name: "daemon-shl83-test".into(),
+            },
+        )
+        .unwrap();
+        let (_, welcome) = conn.recv_message().unwrap();
+        match welcome {
+            Message::Welcome {
+                negotiated_capabilities,
+                max_frame_payload_len,
+                ..
+            } => {
+                conn.set_max_frame_payload(max_frame_payload_len);
+                (conn, negotiated_capabilities)
+            }
+            other => panic!("expected WELCOME, got {other:?}"),
+        }
+    };
+
+    // 1. Unknown future capability bits are cleanly masked out during negotiation
+    let (mut future_conn, future_caps) = connect_caps(
+        Capabilities(Capabilities::EVENTS_BELL.0 | (1u64 << 55) | (1u64 << 63)),
+        DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+    );
+    assert_eq!(future_caps, Capabilities::EVENTS_BELL);
+    future_conn
+        .send_message(
+            2,
+            &Message::Ping {
+                nonce: 77,
+                timestamp_us: 1,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        future_conn.recv_message().unwrap().1,
+        Message::Pong { nonce: 77, .. }
+    ));
+    drop(future_conn);
+
+    // 2. Client with Capabilities::NONE: gated opcodes & fragmented frames rejected cleanly
+    let (mut none_conn, none_caps) = connect_caps(Capabilities::NONE, MIN_FRAME_PAYLOAD_LEN);
+    assert_eq!(none_caps, Capabilities::NONE);
+    let dummy_ref = TerminalRef::new(999, 1);
+    for (req_id, msg) in [
+        (
+            2u32,
+            Message::ScrollbackGet {
+                terminal_ref: dummy_ref,
+                anchor: ScrollbackAnchor::OffsetFromBottom(0),
+                limit: 10,
+            },
+        ),
+        (
+            3u32,
+            Message::InputMouse {
+                terminal_ref: dummy_ref,
+                kind: MouseEventKind::Press,
+                button: MouseButton::Left,
+                col: 0,
+                row: 0,
+                modifiers: Modifiers::NONE,
+            },
+        ),
+        (
+            4u32,
+            Message::InputFocus {
+                terminal_ref: dummy_ref,
+                focused: true,
+            },
+        ),
+    ] {
+        none_conn.send_message(req_id, &msg).unwrap();
+        let (rid, resp) = none_conn.recv_message().unwrap();
+        assert_eq!(rid, req_id);
+        assert!(matches!(
+            resp,
+            Message::Error {
+                code: ErrorCode::CapabilityNotNegotiated,
+                ..
+            }
+        ));
+    }
+    // Send a fragmented frame without CAP_FRAGMENTATION -> rejected with CapabilityNotNegotiated
+    let big_raw = Message::InputRaw {
+        terminal_ref: dummy_ref,
+        bytes: vec![b'A'; (MIN_FRAME_PAYLOAD_LEN as usize) + 256],
+    };
+    let frag_frames = big_raw.to_frames(5, MIN_FRAME_PAYLOAD_LEN, 99).unwrap();
+    assert!(frag_frames.len() >= 2);
+    hexomux_proto::write_frame(
+        none_conn.stream_mut(),
+        &frag_frames[0],
+        MIN_FRAME_PAYLOAD_LEN,
+    )
+    .unwrap();
+    let (rid, resp) = none_conn.recv_message().unwrap();
+    assert_eq!(rid, 5);
+    assert!(matches!(
+        resp,
+        Message::Error {
+            code: ErrorCode::CapabilityNotNegotiated,
+            ..
+        }
+    ));
+    // Connection remains alive and responsive after rejections
+    none_conn
+        .send_message(
+            6,
+            &Message::Ping {
+                nonce: 88,
+                timestamp_us: 2,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        none_conn.recv_message().unwrap().1,
+        Message::Pong { nonce: 88, .. }
+    ));
+    drop(none_conn);
+
+    // 3. Spawn a live shell terminal; attach FULL client + PARTIAL downgrade observer + NO-EVENTS observer
+    let (mut owner, owner_caps) = connect_caps(Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN);
+    assert_eq!(owner_caps, Capabilities::ALL_V1);
+
+    owner
+        .send_message(
+            2,
+            &Message::TerminalCreate {
+                cols: 60,
+                rows: 10,
+                argv: vec!["/bin/sh".into()],
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                env: vec![("PS1".into(), "SH$ ".into())],
+            },
+        )
+        .unwrap();
+    let tref = match owner.recv_message().unwrap().1 {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => panic!("expected TerminalCreateResponse, got {other:?}"),
+    };
+
+    // Owner subscribes interactively WITH INCLUDE_EVENTS
+    owner
+        .send_message(
+            3,
+            &Message::Subscribe {
+                terminal_id: tref.terminal_id,
+                incarnation: Some(tref.incarnation),
+                priority: SubscriptionPriority::High,
+                max_fps: 120,
+                flags: SubscribeFlags(
+                    SubscribeFlags::REQUEST_INITIAL_SNAPSHOT | SubscribeFlags::INCLUDE_EVENTS,
+                ),
+            },
+        )
+        .unwrap();
+    let mut got_sub = false;
+    let mut got_snap = false;
+    let mut last_seq = 0u64;
+    while !(got_sub && got_snap) {
+        let (rid, m) = owner.recv_message().unwrap();
+        if rid == 3 {
+            assert!(matches!(m, Message::SubscribeResponse { .. }));
+            got_sub = true;
+        } else if let Message::GridSnapshot { frame_seq, .. } = m {
+            last_seq = frame_seq;
+            got_snap = true;
+        }
+    }
+
+    // Partial observer: ONLY Bell + Progress (NO Hyperlinks, NO Clipboard, NO Kitty, NO Mouse, NO Focus)
+    let (mut partial_obs, _) = connect_caps(
+        Capabilities::EVENTS_BELL.union(Capabilities::EVENTS_PROGRESS),
+        DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+    );
+    partial_obs
+        .send_message(
+            2,
+            &Message::Subscribe {
+                terminal_id: tref.terminal_id,
+                incarnation: Some(tref.incarnation),
+                priority: SubscriptionPriority::Normal,
+                max_fps: 120,
+                flags: SubscribeFlags(
+                    SubscribeFlags::REQUEST_INITIAL_SNAPSHOT
+                        | SubscribeFlags::INCLUDE_EVENTS
+                        | SubscribeFlags::READ_ONLY,
+                ),
+            },
+        )
+        .unwrap();
+    let mut p_sub = false;
+    let mut p_snap = false;
+    while !(p_sub && p_snap) {
+        let (rid, m) = partial_obs.recv_message().unwrap();
+        if rid == 2 {
+            p_sub = true;
+        } else if matches!(m, Message::GridSnapshot { .. }) {
+            p_snap = true;
+        }
+    }
+
+    // No-events observer: ALL_V1 negotiated, but SubscribeFlags lacks INCLUDE_EVENTS
+    let (mut quiet_obs, _) = connect_caps(Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN);
+    quiet_obs
+        .send_message(
+            2,
+            &Message::Subscribe {
+                terminal_id: tref.terminal_id,
+                incarnation: Some(tref.incarnation),
+                priority: SubscriptionPriority::Normal,
+                max_fps: 120,
+                flags: SubscribeFlags(
+                    SubscribeFlags::REQUEST_INITIAL_SNAPSHOT | SubscribeFlags::READ_ONLY,
+                ),
+            },
+        )
+        .unwrap();
+    let mut q_sub = false;
+    let mut q_snap = false;
+    while !(q_sub && q_snap) {
+        let (rid, m) = quiet_obs.recv_message().unwrap();
+        if rid == 2 {
+            q_sub = true;
+        } else if matches!(m, Message::GridSnapshot { .. }) {
+            q_snap = true;
+        }
+    }
+
+    // Negative ownership check: read-only observer rejected on INPUT_MOUSE & INPUT_FOCUS
+    quiet_obs
+        .send_message(
+            3,
+            &Message::InputMouse {
+                terminal_ref: tref,
+                kind: MouseEventKind::Press,
+                button: MouseButton::Left,
+                col: 1,
+                row: 1,
+                modifiers: Modifiers::NONE,
+            },
+        )
+        .unwrap();
+    loop {
+        let (rid, m) = quiet_obs.recv_message().unwrap();
+        if rid == 3 {
+            assert!(matches!(
+                m,
+                Message::Error {
+                    code: ErrorCode::ReadOnly,
+                    ..
+                }
+            ));
+            break;
+        }
+    }
+    quiet_obs
+        .send_message(
+            4,
+            &Message::InputFocus {
+                terminal_ref: tref,
+                focused: true,
+            },
+        )
+        .unwrap();
+    loop {
+        let (rid, m) = quiet_obs.recv_message().unwrap();
+        if rid == 4 {
+            assert!(matches!(
+                m,
+                Message::Error {
+                    code: ErrorCode::ReadOnly,
+                    ..
+                }
+            ));
+            break;
+        }
+    }
+
+    // Emit Bell + OSC 9;4 + OSC 52 + OSC 8 hyperlink + Kitty keyboard + Mouse mode from shell
+    let cmd = "printf '\\007\\033]9;4;1;55\\007\\033]52;c;b2s=\\007\\033]8;id=lk;https://example.org\\033\\\\LINK\\033]8;;\\033\\\\\\033[>1u\\033[?1002h\\033[?1006hDONE_EV\\n'\n";
+    owner
+        .send_message(
+            4,
+            &Message::InputText {
+                terminal_ref: tref,
+                text: cmd.into(),
+            },
+        )
+        .unwrap();
+
+    // Collect owner events until all 5 expected one-shot events arrive
+    let mut owner_events: Vec<(u64, TerminalEvent)> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut got_input_ok = false;
+    while Instant::now() < deadline && (!got_input_ok || owner_events.len() < 5) {
+        owner
+            .stream_mut()
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        match owner.recv_message() {
+            Ok((4, Message::Ok)) => got_input_ok = true,
+            Ok((
+                _,
+                Message::TerminalEvent {
+                    event_seq, event, ..
+                },
+            )) => {
+                owner_events.push((event_seq, event));
+            }
+            Ok((_, Message::GridUpdate { frame_seq, .. }))
+            | Ok((_, Message::GridSnapshot { frame_seq, .. })) => {
+                last_seq = frame_seq;
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    assert!(got_input_ok);
+    assert!(
+        owner_events.len() >= 5,
+        "expected >= 5 ordered events on owner, got {owner_events:?}"
+    );
+    for pair in owner_events.windows(2) {
+        assert!(
+            pair[0].0 < pair[1].0,
+            "event_seq must be strictly monotonic"
+        );
+    }
+    assert!(owner_events
+        .iter()
+        .any(|(_, e)| matches!(e, TerminalEvent::Bell)));
+    assert!(owner_events.iter().any(|(_, e)| matches!(
+        e,
+        TerminalEvent::Progress {
+            state: ProgressState::Normal,
+            percent: 55
+        }
+    )));
+    assert!(owner_events.iter().any(|(_, e)| matches!(
+        e,
+        TerminalEvent::ClipboardSet {
+            target: ClipboardTarget::Clipboard,
+            data
+        } if data == b"ok"
+    )));
+    assert!(owner_events.iter().any(|(_, e)| matches!(
+        e,
+        TerminalEvent::HyperlinkDefine { uri, id_param, .. }
+            if uri == "https://example.org" && id_param.as_deref() == Some("lk")
+    )));
+    assert!(owner_events.iter().any(|(_, e)| matches!(
+        e,
+        TerminalEvent::MouseModeChanged {
+            tracking: MouseTrackingMode::ButtonEvent,
+            sgr_encoding: true
+        }
+    )));
+
+    // CRITICAL INVARIANT: RESYNC MUST NEVER REPLAY ANY ONE-SHOT SIDE EFFECTS!
+    let pre_resync_max_event_seq = owner_events.last().unwrap().0;
+    owner
+        .send_message(
+            5,
+            &Message::Resync {
+                terminal_ref: tref,
+                last_seen_seq: last_seq,
+            },
+        )
+        .unwrap();
+    let mut got_resync_ok = false;
+    let mut got_resync_snap = false;
+    let mut replayed_events = Vec::new();
+    let r_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < r_deadline && !(got_resync_ok && got_resync_snap) {
+        owner
+            .stream_mut()
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        if let Ok((rid, msg)) = owner.recv_message() {
+            match (rid, msg) {
+                (5, Message::Ok) => got_resync_ok = true,
+                (0, Message::GridSnapshot { .. }) => got_resync_snap = true,
+                (
+                    0,
+                    Message::TerminalEvent {
+                        event_seq, event, ..
+                    },
+                ) => {
+                    replayed_events.push((event_seq, event));
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(got_resync_ok && got_resync_snap);
+    // Drain briefly to ensure no straggling replayed events arrive
+    owner
+        .stream_mut()
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    while let Ok((_, msg)) = owner.recv_message() {
+        if let Message::TerminalEvent {
+            event_seq, event, ..
+        } = msg
+        {
+            replayed_events.push((event_seq, event));
+        }
+    }
+    assert!(
+        replayed_events.is_empty(),
+        "RESYNC must NEVER replay one-shot events, got {replayed_events:?}"
+    );
+
+    // Trigger one MORE bell after RESYNC and verify it arrives cleanly with event_seq > pre_resync_max_event_seq
+    owner
+        .send_message(
+            6,
+            &Message::InputText {
+                terminal_ref: tref,
+                text: "printf '\\007'\n".into(),
+            },
+        )
+        .unwrap();
+    let mut post_resync_bell = None;
+    let post_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < post_deadline && post_resync_bell.is_none() {
+        owner
+            .stream_mut()
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        if let Ok((
+            _,
+            Message::TerminalEvent {
+                event_seq,
+                event: TerminalEvent::Bell,
+                ..
+            },
+        )) = owner.recv_message()
+        {
+            post_resync_bell = Some(event_seq);
+        }
+    }
+    let bell_seq = post_resync_bell.expect("post-RESYNC bell should arrive");
+    assert!(bell_seq > pre_resync_max_event_seq);
+
+    // Check partial_obs: ONLY Bell & Progress received; ZERO Clipboard/Hyperlink/Mouse events;
+    // AND grid frames have hyperlink_id == 0 and KITTY_KEYBOARD_ACTIVE == 0!
+    partial_obs
+        .stream_mut()
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut partial_events = Vec::new();
+    while let Ok((_, msg)) = partial_obs.recv_message() {
+        match msg {
+            Message::TerminalEvent {
+                event_seq, event, ..
+            } => {
+                assert!(
+                    matches!(event, TerminalEvent::Bell | TerminalEvent::Progress { .. }),
+                    "partial observer received unnegotiated event: {event:?}"
+                );
+                partial_events.push((event_seq, event));
+            }
+            Message::GridSnapshot {
+                modes, rows_data, ..
+            } => {
+                assert_eq!(modes.0 & TerminalModes::KITTY_KEYBOARD_ACTIVE, 0);
+                for row in rows_data {
+                    assert!(row.cells.iter().all(|c| c.style.hyperlink_id == 0));
+                }
+            }
+            Message::GridUpdate {
+                modes, dirty_rows, ..
+            } => {
+                assert_eq!(modes.0 & TerminalModes::KITTY_KEYBOARD_ACTIVE, 0);
+                for dr in dirty_rows {
+                    assert!(dr.row.cells.iter().all(|c| c.style.hyperlink_id == 0));
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(partial_events.len() >= 2);
+    for pair in partial_events.windows(2) {
+        assert!(pair[0].0 < pair[1].0);
+    }
+
+    // Check quiet_obs (no INCLUDE_EVENTS): received ZERO TerminalEvent messages!
+    quiet_obs
+        .stream_mut()
+        .set_read_timeout(Some(Duration::from_millis(150)))
+        .unwrap();
+    while let Ok((_, msg)) = quiet_obs.recv_message() {
+        assert!(
+            !matches!(msg, Message::TerminalEvent { .. }),
+            "observer without INCLUDE_EVENTS must never receive TerminalEvent"
+        );
+    }
+
+    // Negative ScrollbackGet: stale incarnation & unknown terminal
+    owner
+        .stream_mut()
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    owner
+        .send_message(
+            7,
+            &Message::ScrollbackGet {
+                terminal_ref: TerminalRef {
+                    terminal_id: tref.terminal_id,
+                    incarnation: Incarnation(tref.incarnation.0 + 99),
+                },
+                anchor: ScrollbackAnchor::OffsetFromBottom(0),
+                limit: 10,
+            },
+        )
+        .unwrap();
+    loop {
+        let (rid, msg) = owner.recv_message().unwrap();
+        if rid == 7 {
+            assert!(matches!(
+                msg,
+                Message::Error {
+                    code: ErrorCode::IncarnationMismatch,
+                    ..
+                }
+            ));
+            break;
+        }
+    }
+    owner
+        .send_message(
+            8,
+            &Message::ScrollbackGet {
+                terminal_ref: TerminalRef {
+                    terminal_id: TerminalId(999_999),
+                    incarnation: Incarnation(1),
+                },
+                anchor: ScrollbackAnchor::OffsetFromBottom(0),
+                limit: 10,
+            },
+        )
+        .unwrap();
+    loop {
+        let (rid, msg) = owner.recv_message().unwrap();
+        if rid == 8 {
+            assert!(matches!(
+                msg,
+                Message::Error {
+                    code: ErrorCode::TerminalNotFound,
+                    ..
+                }
+            ));
+            break;
+        }
+    }
+
+    // Clean teardown
+    owner
+        .send_message(
+            9,
+            &Message::TerminalClose {
+                terminal_ref: tref,
+                force: true,
+            },
+        )
+        .unwrap();
+    loop {
+        let (rid, msg) = owner.recv_message().unwrap();
+        if rid == 9 {
+            assert_eq!(msg, Message::Ok);
+            break;
+        }
+    }
+
+    drop(owner);
+    drop(partial_obs);
+    drop(quiet_obs);
+    daemon.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
 }

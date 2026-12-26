@@ -11,9 +11,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hexomux_proto::{
     connect_unix_stream, Capabilities, CellAttrs, CellContent, CellStyle, CellWidth, Color,
     CursorState, DirtyRow, ErrorCode, FramedConn, GridRow, Incarnation, KeyCode, KeyEventKind,
-    Message, Modifiers, ProtocolError, ScreenKind, SignalKind, SubscribeFlags,
-    SubscriptionPriority, TerminalId, TerminalInfo, TerminalModes, TerminalRef, TerminalState,
-    WaitStatus, DEFAULT_MAX_FRAME_PAYLOAD_LEN, MAX_TEXT_INPUT_LEN, PROTOCOL_VERSION_V1,
+    Message, Modifiers, MouseButton, MouseEventKind, ProtocolError, ScreenKind, ScrollbackAnchor,
+    ScrollbackPageFlags, SignalKind, SubscribeFlags, SubscriptionPriority, TerminalId,
+    TerminalInfo, TerminalModes, TerminalRef, TerminalState, WaitStatus,
+    DEFAULT_MAX_FRAME_PAYLOAD_LEN, MAX_TEXT_INPUT_LEN, PROTOCOL_VERSION_V1,
 };
 
 /// Result of the `HELLO` / `WELCOME` handshake.
@@ -70,6 +71,21 @@ impl From<ProtocolError> for ClientError {
     fn from(value: ProtocolError) -> Self {
         Self::Protocol(value)
     }
+}
+
+/// Decoded scrollback page returned by [`HexomuxClient::scrollback_get`].
+#[derive(Debug, Clone)]
+pub struct ScrollbackPageData {
+    pub terminal_ref: TerminalRef,
+    pub total_lines: u32,
+    pub offset_from_bottom: u32,
+    pub history_epoch: u64,
+    pub earliest_line_id: u64,
+    pub first_line_id: u64,
+    pub truncated_lines: u64,
+    pub flags: ScrollbackPageFlags,
+    pub cols: u16,
+    pub rows: Vec<GridRow>,
 }
 
 /// Captured atomic viewport state of a terminal returned by [`HexomuxClient::capture_terminal`].
@@ -812,6 +828,89 @@ impl HexomuxClient {
             Message::Ok => Ok(()),
             other => Err(ClientError::UnexpectedMessage(format!(
                 "expected OK, got {:?}",
+                other.opcode()
+            ))),
+        }
+    }
+
+    pub fn send_input_mouse(
+        &mut self,
+        terminal_ref: TerminalRef,
+        kind: MouseEventKind,
+        button: MouseButton,
+        col: u16,
+        row: u16,
+        modifiers: Modifiers,
+    ) -> Result<(), ClientError> {
+        match self.request(&Message::InputMouse {
+            terminal_ref,
+            kind,
+            button,
+            col,
+            row,
+            modifiers,
+        })? {
+            Message::Ok => Ok(()),
+            other => Err(ClientError::UnexpectedMessage(format!(
+                "expected OK, got {:?}",
+                other.opcode()
+            ))),
+        }
+    }
+
+    pub fn send_input_focus(
+        &mut self,
+        terminal_ref: TerminalRef,
+        focused: bool,
+    ) -> Result<(), ClientError> {
+        match self.request(&Message::InputFocus {
+            terminal_ref,
+            focused,
+        })? {
+            Message::Ok => Ok(()),
+            other => Err(ClientError::UnexpectedMessage(format!(
+                "expected OK, got {:?}",
+                other.opcode()
+            ))),
+        }
+    }
+
+    pub fn scrollback_get(
+        &mut self,
+        terminal_ref: TerminalRef,
+        anchor: ScrollbackAnchor,
+        limit: u16,
+    ) -> Result<ScrollbackPageData, ClientError> {
+        match self.request(&Message::ScrollbackGet {
+            terminal_ref,
+            anchor,
+            limit,
+        })? {
+            Message::ScrollbackPage {
+                terminal_ref,
+                total_lines,
+                offset_from_bottom,
+                history_epoch,
+                earliest_line_id,
+                first_line_id,
+                truncated_lines,
+                flags,
+                cols,
+                rows,
+            } => Ok(ScrollbackPageData {
+                terminal_ref,
+                total_lines,
+                offset_from_bottom,
+                history_epoch,
+                earliest_line_id,
+                first_line_id,
+                truncated_lines,
+                flags,
+                cols,
+                rows,
+            }),
+            other => Err(ClientError::UnexpectedMessage(format!(
+                "expected SCROLLBACK_PAGE, got {:?}",
                 other.opcode()
             ))),
         }

@@ -4,10 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use hexomux_proto::{
-    connect_unix_stream, read_frame, write_frame, Capabilities, CellContent, CellWidth, Color,
-    CursorShape, ErrorCode, Frame, FrameFlags, FrameHeader, FramedConn, Incarnation, KeyCode,
-    KeyEventKind, Message, Modifiers, Opcode, ScreenKind, SignalKind, SubscribeFlags,
-    SubscriptionPriority, TerminalState, WaitStatus, DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+    connect_unix_stream, read_frame, write_frame, Capabilities, CellContent, CellStyle, CellWidth,
+    ClipboardTarget, Color, CursorShape, CursorState, ErrorCode, Frame, FrameFlags, FrameHeader,
+    FramedConn, GridRow, Incarnation, KeyCode, KeyEventKind, Message, Modifiers, MouseButton,
+    MouseEventKind, MouseTrackingMode, Opcode, ProgressState, ScreenKind, ScrollbackAnchor,
+    ScrollbackPageFlags, SignalKind, SubscribeFlags, SubscriptionPriority, TerminalEvent,
+    TerminalModes, TerminalRef, TerminalState, WaitStatus, DEFAULT_MAX_FRAME_PAYLOAD_LEN,
     MIN_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION_V1,
 };
 
@@ -286,7 +288,7 @@ fn lifecycle_incarnation_and_capability_gating_over_uds() {
             3,
             &Message::ScrollbackGet {
                 terminal_ref: first_ref,
-                offset_from_bottom: 0,
+                anchor: hexomux_proto::ScrollbackAnchor::OffsetFromBottom(0),
                 limit: 8,
             },
         )
@@ -457,7 +459,7 @@ fn lifecycle_incarnation_and_capability_gating_over_uds() {
             9,
             &Message::ScrollbackGet {
                 terminal_ref: tref2,
-                offset_from_bottom: 0,
+                anchor: hexomux_proto::ScrollbackAnchor::OffsetFromBottom(0),
                 limit: 10,
             },
         )
@@ -648,4 +650,329 @@ fn mock_server_streams_1_16_64_100_and_256_synthetic_terminals() {
 
         server.shutdown();
     }
+}
+
+#[test]
+fn positive_negative_and_unsupported_capability_fixture_stream_parity() {
+    use crate::synthetic::{write_grapheme_to_row, write_text_to_row};
+
+    let tref = TerminalRef::new(0x5050, 2);
+
+    // 1. Positive binary wire stream: ScrollbackGet/ScrollbackPage (anchored, wrapped, CJK,
+    //    grapheme, truncated, alt-screen) + Resync with zero replayed events + all 6 ordered events
+    let mut sb_row0 = GridRow::blank(15);
+    write_text_to_row(&mut sb_row0, 0, "日本語漢字한글中", CellStyle::default());
+    let mut sb_row1 = GridRow::blank(15);
+    write_grapheme_to_row(&mut sb_row1, 0, "👨‍👩‍👧‍👦", true, CellStyle::default());
+
+    let positive_msgs = vec![
+        (
+            1u32,
+            Message::Hello {
+                client_min_version: PROTOCOL_VERSION_V1,
+                client_max_version: PROTOCOL_VERSION_V1,
+                capabilities: Capabilities::ALL_V1,
+                max_frame_payload_len: DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+                client_name: "shl83-fixture".into(),
+            },
+        ),
+        (
+            1,
+            Message::Welcome {
+                negotiated_version: PROTOCOL_VERSION_V1,
+                server_capabilities: Capabilities::ALL_V1,
+                negotiated_capabilities: Capabilities::ALL_V1,
+                max_frame_payload_len: DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+                max_paste_len: hexomux_proto::MAX_PASTE_LEN as u32,
+                server_name: "hexomuxd".into(),
+                server_instance_id: 42,
+            },
+        ),
+        (
+            0,
+            Message::GridSnapshot {
+                terminal_ref: tref,
+                frame_seq: 1,
+                cols: 15,
+                rows: 2,
+                screen: ScreenKind::Normal,
+                cursor: CursorState {
+                    col: 0,
+                    row: 0,
+                    visible: true,
+                    shape: CursorShape::Block,
+                    blinking: false,
+                },
+                modes: TerminalModes(TerminalModes::AUTO_WRAP),
+                title: "sb-ev".into(),
+                scrollback_lines: 20,
+                rows_data: vec![GridRow::blank(15); 2],
+            },
+        ),
+        (
+            2,
+            Message::ScrollbackGet {
+                terminal_ref: tref,
+                anchor: ScrollbackAnchor::BeforeLineId(120),
+                limit: 2,
+            },
+        ),
+        (
+            2,
+            Message::ScrollbackPage {
+                terminal_ref: tref,
+                total_lines: 20,
+                offset_from_bottom: 10,
+                history_epoch: 2,
+                earliest_line_id: 101,
+                first_line_id: 118,
+                truncated_lines: 100,
+                flags: ScrollbackPageFlags(
+                    ScrollbackPageFlags::HAS_MORE_OLDER | ScrollbackPageFlags::HISTORY_TRUNCATED,
+                ),
+                cols: 15,
+                rows: vec![sb_row0, sb_row1],
+            },
+        ),
+        (
+            3,
+            Message::ScrollbackGet {
+                terminal_ref: tref,
+                anchor: ScrollbackAnchor::BeforeLineId(50),
+                limit: 8,
+            },
+        ),
+        (
+            3,
+            Message::ScrollbackPage {
+                terminal_ref: tref,
+                total_lines: 20,
+                offset_from_bottom: 0,
+                history_epoch: 2,
+                earliest_line_id: 101,
+                first_line_id: 0,
+                truncated_lines: 100,
+                flags: ScrollbackPageFlags(
+                    ScrollbackPageFlags::HISTORY_TRUNCATED | ScrollbackPageFlags::ANCHOR_EVICTED,
+                ),
+                cols: 15,
+                rows: vec![],
+            },
+        ),
+        (
+            0,
+            Message::TerminalEvent {
+                terminal_ref: tref,
+                event_seq: 1,
+                event: TerminalEvent::Bell,
+            },
+        ),
+        (
+            0,
+            Message::TerminalEvent {
+                terminal_ref: tref,
+                event_seq: 2,
+                event: TerminalEvent::Progress {
+                    state: ProgressState::Normal,
+                    percent: 80,
+                },
+            },
+        ),
+        (
+            0,
+            Message::TerminalEvent {
+                terminal_ref: tref,
+                event_seq: 3,
+                event: TerminalEvent::ClipboardSet {
+                    target: ClipboardTarget::Clipboard,
+                    data: b"consent-owned-by-client".to_vec(),
+                },
+            },
+        ),
+        (
+            0,
+            Message::TerminalEvent {
+                terminal_ref: tref,
+                event_seq: 4,
+                event: TerminalEvent::HyperlinkDefine {
+                    hyperlink_id: 1,
+                    uri: "https://example.com/link".into(),
+                    id_param: Some("l1".into()),
+                },
+            },
+        ),
+        (
+            0,
+            Message::TerminalEvent {
+                terminal_ref: tref,
+                event_seq: 5,
+                event: TerminalEvent::FocusChanged { focused: true },
+            },
+        ),
+        (
+            0,
+            Message::TerminalEvent {
+                terminal_ref: tref,
+                event_seq: 6,
+                event: TerminalEvent::MouseModeChanged {
+                    tracking: MouseTrackingMode::AnyEvent,
+                    sgr_encoding: true,
+                },
+            },
+        ),
+        (
+            4,
+            Message::Resync {
+                terminal_ref: tref,
+                last_seen_seq: 1,
+            },
+        ),
+        (4, Message::Ok),
+        (
+            0,
+            Message::GridSnapshot {
+                terminal_ref: tref,
+                frame_seq: 2,
+                cols: 15,
+                rows: 2,
+                screen: ScreenKind::Normal,
+                cursor: CursorState {
+                    col: 0,
+                    row: 0,
+                    visible: true,
+                    shape: CursorShape::Block,
+                    blinking: false,
+                },
+                modes: TerminalModes(TerminalModes::AUTO_WRAP),
+                title: "sb-ev".into(),
+                scrollback_lines: 20,
+                rows_data: vec![GridRow::blank(15); 2],
+            },
+        ),
+    ];
+
+    let mut wire = Vec::new();
+    for (idx, (rid, msg)) in positive_msgs.iter().enumerate() {
+        for f in msg
+            .to_frames(*rid, DEFAULT_MAX_FRAME_PAYLOAD_LEN, (idx as u32) + 1)
+            .unwrap()
+        {
+            wire.extend_from_slice(&f.encode_to_vec().unwrap());
+        }
+    }
+    let (summary, decoded) = verify_fixture_bytes(&wire).expect("positive fixture must verify");
+    assert_eq!(summary.events, 6);
+    assert_eq!(summary.snapshots, 2);
+    assert_eq!(decoded, positive_msgs);
+
+    // 2. Negative binary fixture: non-monotonic event_seq (duplicate side effect across resync!)
+    let mut bad_wire = wire.clone();
+    let dup_ev = Message::TerminalEvent {
+        terminal_ref: tref,
+        event_seq: 6, // non-monotonic duplicate!
+        event: TerminalEvent::Bell,
+    };
+    for f in dup_ev
+        .to_frames(0, DEFAULT_MAX_FRAME_PAYLOAD_LEN, 999)
+        .unwrap()
+    {
+        bad_wire.extend_from_slice(&f.encode_to_vec().unwrap());
+    }
+    assert!(
+        verify_fixture_bytes(&bad_wire).is_err(),
+        "non-monotonic duplicate event_seq must be rejected"
+    );
+
+    // 3. Negative binary fixture: ScrollbackPage claiming ALT_SCREEN_ACTIVE with non-empty rows
+    let mut bad_alt_sb = Vec::new();
+    let bad_sb_msg = Message::ScrollbackPage {
+        terminal_ref: tref,
+        total_lines: 1,
+        offset_from_bottom: 0,
+        history_epoch: 1,
+        earliest_line_id: 1,
+        first_line_id: 1,
+        truncated_lines: 0,
+        flags: ScrollbackPageFlags(ScrollbackPageFlags::ALT_SCREEN_ACTIVE),
+        cols: 10,
+        rows: vec![GridRow::blank(10)],
+    };
+    for f in bad_sb_msg
+        .to_frames(1, DEFAULT_MAX_FRAME_PAYLOAD_LEN, 1)
+        .unwrap()
+    {
+        bad_alt_sb.extend_from_slice(&f.encode_to_vec().unwrap());
+    }
+    assert!(verify_fixture_bytes(&bad_alt_sb).is_err());
+
+    // 4. Unsupported-capability fixture check against MockServer: unnegotiated MOUSE/FOCUS/SCROLLBACK
+    let sock = temp_socket_path("unsupported-caps-matrix");
+    let server = MockServer::start(MockServerConfig {
+        initial_terminals: 1,
+        ..MockServerConfig::new(&sock)
+    })
+    .unwrap();
+    let stream = connect_unix_stream(&sock).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut conn = FramedConn::new(stream);
+    conn.send_message(
+        1,
+        &Message::Hello {
+            client_min_version: PROTOCOL_VERSION_V1,
+            client_max_version: PROTOCOL_VERSION_V1,
+            capabilities: Capabilities(1u64 << 60), // unknown future bit only
+            max_frame_payload_len: DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+            client_name: "downgrade-fixture".into(),
+        },
+    )
+    .unwrap();
+    match conn.recv_message().unwrap().1 {
+        Message::Welcome {
+            negotiated_capabilities,
+            ..
+        } => assert_eq!(negotiated_capabilities, Capabilities::NONE),
+        other => panic!("expected WELCOME, got {other:?}"),
+    }
+    for (req_id, msg) in [
+        (
+            2u32,
+            Message::ScrollbackGet {
+                terminal_ref: TerminalRef::new(1001, 1),
+                anchor: ScrollbackAnchor::OffsetFromBottom(0),
+                limit: 4,
+            },
+        ),
+        (
+            3,
+            Message::InputMouse {
+                terminal_ref: TerminalRef::new(1001, 1),
+                kind: MouseEventKind::Press,
+                button: MouseButton::Left,
+                col: 0,
+                row: 0,
+                modifiers: Modifiers::NONE,
+            },
+        ),
+        (
+            4,
+            Message::InputFocus {
+                terminal_ref: TerminalRef::new(1001, 1),
+                focused: true,
+            },
+        ),
+    ] {
+        conn.send_message(req_id, &msg).unwrap();
+        let (rid, err) = conn.recv_message().unwrap();
+        assert_eq!(rid, req_id);
+        assert!(matches!(
+            err,
+            Message::Error {
+                code: ErrorCode::CapabilityNotNegotiated,
+                ..
+            }
+        ));
+    }
+    server.shutdown();
 }

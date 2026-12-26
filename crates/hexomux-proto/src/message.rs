@@ -2,11 +2,12 @@ use crate::error::{ErrorCode, ProtocolError};
 use crate::frame::{fragment_payload, Frame, ReassembledMessage, MAX_FRAME_PAYLOAD_LEN};
 use crate::types::{
     validate_grid_dims, Capabilities, CursorState, DirtyRow, GridRow, Incarnation, KeyCode,
-    KeyEventKind, Modifiers, MouseButton, MouseEventKind, ScreenKind, SignalKind, SubscribeFlags,
-    SubscriptionPriority, TerminalEvent, TerminalId, TerminalInfo, TerminalModes, TerminalRef,
-    TerminalState, WaitStatus, MAX_ARGV_COUNT, MAX_ARG_STR_LEN, MAX_ENV_COUNT, MAX_ERROR_MSG_LEN,
-    MAX_PASTE_LEN, MAX_PEER_NAME_LEN, MAX_SCROLLBACK_PAGE_ROWS, MAX_TERMINAL_LIST_LEN,
-    MAX_TEXT_INPUT_LEN, MAX_TITLE_LEN,
+    KeyEventKind, Modifiers, MouseButton, MouseEventKind, ScreenKind, ScrollbackAnchor,
+    ScrollbackPageFlags, SignalKind, SubscribeFlags, SubscriptionPriority, TerminalEvent,
+    TerminalId, TerminalInfo, TerminalModes, TerminalRef, TerminalState, WaitStatus,
+    MAX_ARGV_COUNT, MAX_ARG_STR_LEN, MAX_ENV_COUNT, MAX_ERROR_MSG_LEN, MAX_PASTE_LEN,
+    MAX_PEER_NAME_LEN, MAX_SCROLLBACK_PAGE_ROWS, MAX_TERMINAL_LIST_LEN, MAX_TEXT_INPUT_LEN,
+    MAX_TITLE_LEN,
 };
 use crate::wire::{WireReader, WireWriter};
 
@@ -273,13 +274,18 @@ pub enum Message {
     // --- Capability-Gated Scrollback ---
     ScrollbackGet {
         terminal_ref: TerminalRef,
-        offset_from_bottom: u32,
+        anchor: ScrollbackAnchor,
         limit: u16,
     },
     ScrollbackPage {
         terminal_ref: TerminalRef,
         total_lines: u32,
         offset_from_bottom: u32,
+        history_epoch: u64,
+        earliest_line_id: u64,
+        first_line_id: u64,
+        truncated_lines: u64,
+        flags: ScrollbackPageFlags,
         cols: u16,
         rows: Vec<GridRow>,
     },
@@ -668,7 +674,7 @@ impl Message {
             }
             Self::ScrollbackGet {
                 terminal_ref,
-                offset_from_bottom,
+                anchor,
                 limit,
             } => {
                 if *limit == 0 || *limit > MAX_SCROLLBACK_PAGE_ROWS {
@@ -680,17 +686,47 @@ impl Message {
                     });
                 }
                 terminal_ref.encode(&mut w);
-                w.write_u32(*offset_from_bottom);
+                anchor.encode(&mut w)?;
                 w.write_u16(*limit);
             }
             Self::ScrollbackPage {
                 terminal_ref,
                 total_lines,
                 offset_from_bottom,
+                history_epoch,
+                earliest_line_id,
+                first_line_id,
+                truncated_lines,
+                flags,
                 cols,
                 rows,
             } => {
                 validate_grid_dims(*cols, 1)?;
+                flags.validate()?;
+                if *history_epoch == 0 {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "scrollback.history_epoch",
+                        detail: "history_epoch must be >= 1".into(),
+                    });
+                }
+                if *earliest_line_id == 0 {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "scrollback.earliest_line_id",
+                        detail: "earliest_line_id must be >= 1".into(),
+                    });
+                }
+                if rows.is_empty() && *first_line_id != 0 {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "scrollback.first_line_id",
+                        detail: "first_line_id must be 0 when rows is empty".into(),
+                    });
+                }
+                if !rows.is_empty() && *first_line_id == 0 {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "scrollback.first_line_id",
+                        detail: "first_line_id must be >= 1 when rows is non-empty".into(),
+                    });
+                }
                 if rows.len() > usize::from(MAX_SCROLLBACK_PAGE_ROWS) {
                     return Err(ProtocolError::LimitExceeded {
                         field: "scrollback.rows",
@@ -701,6 +737,11 @@ impl Message {
                 terminal_ref.encode(&mut w);
                 w.write_u32(*total_lines);
                 w.write_u32(*offset_from_bottom);
+                w.write_u64(*history_epoch);
+                w.write_u64(*earliest_line_id);
+                w.write_u64(*first_line_id);
+                w.write_u64(*truncated_lines);
+                w.write_u16(flags.0);
                 w.write_u16(*cols);
                 w.write_u16(rows.len() as u16);
                 for row in rows {
@@ -1028,7 +1069,7 @@ impl Message {
             }
             Opcode::ScrollbackGet => {
                 let terminal_ref = TerminalRef::decode(&mut r)?;
-                let offset_from_bottom = r.read_u32()?;
+                let anchor = ScrollbackAnchor::decode(&mut r)?;
                 let limit = r.read_u16()?;
                 if limit == 0 || limit > MAX_SCROLLBACK_PAGE_ROWS {
                     return Err(ProtocolError::InvalidValue {
@@ -1040,7 +1081,7 @@ impl Message {
                 }
                 Self::ScrollbackGet {
                     terminal_ref,
-                    offset_from_bottom,
+                    anchor,
                     limit,
                 }
             }
@@ -1048,6 +1089,24 @@ impl Message {
                 let terminal_ref = TerminalRef::decode(&mut r)?;
                 let total_lines = r.read_u32()?;
                 let offset_from_bottom = r.read_u32()?;
+                let history_epoch = r.read_u64()?;
+                if history_epoch == 0 {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "scrollback.history_epoch",
+                        detail: "history_epoch must be >= 1".into(),
+                    });
+                }
+                let earliest_line_id = r.read_u64()?;
+                if earliest_line_id == 0 {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "scrollback.earliest_line_id",
+                        detail: "earliest_line_id must be >= 1".into(),
+                    });
+                }
+                let first_line_id = r.read_u64()?;
+                let truncated_lines = r.read_u64()?;
+                let flags = ScrollbackPageFlags(r.read_u16()?);
+                flags.validate()?;
                 let cols = r.read_u16()?;
                 validate_grid_dims(cols, 1)?;
                 let count = usize::from(r.read_u16()?);
@@ -1058,6 +1117,18 @@ impl Message {
                         max: usize::from(MAX_SCROLLBACK_PAGE_ROWS),
                     });
                 }
+                if count == 0 && first_line_id != 0 {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "scrollback.first_line_id",
+                        detail: "first_line_id must be 0 when rows is empty".into(),
+                    });
+                }
+                if count > 0 && first_line_id == 0 {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "scrollback.first_line_id",
+                        detail: "first_line_id must be >= 1 when rows is non-empty".into(),
+                    });
+                }
                 let mut rows = Vec::with_capacity(count);
                 for _ in 0..count {
                     rows.push(GridRow::decode(cols, &mut r)?);
@@ -1066,6 +1137,11 @@ impl Message {
                     terminal_ref,
                     total_lines,
                     offset_from_bottom,
+                    history_epoch,
+                    earliest_line_id,
+                    first_line_id,
+                    truncated_lines,
+                    flags,
                     cols,
                     rows,
                 }

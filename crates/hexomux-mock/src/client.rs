@@ -171,7 +171,7 @@ pub fn run_smoke_client(config: &SmokeClientConfig) -> Result<SmokeReport, Strin
             sb_req,
             &Message::ScrollbackGet {
                 terminal_ref: terminals[0].terminal_ref,
-                offset_from_bottom: 0,
+                anchor: hexomux_proto::ScrollbackAnchor::OffsetFromBottom(0),
                 limit: 16,
             },
         )

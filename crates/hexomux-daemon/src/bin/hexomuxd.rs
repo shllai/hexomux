@@ -18,6 +18,8 @@ fn print_help() {
            --max-frame-payload <BYTES> Wire frame payload ceiling ({MIN_FRAME_PAYLOAD_LEN}..={MAX_FRAME_PAYLOAD_LEN}, default {DEFAULT_MAX_FRAME_PAYLOAD_LEN})\n\
            --default-fps <N>           Default subscription frame rate cap (default 60)\n\
            --shards <N>                Number of !Send libghostty-vt worker shards\n\
+           --max-scrollback-lines <N>  Maximum scrollback lines per terminal (default 10000)\n\
+           --max-scrollback-bytes <N>  Maximum scrollback memory in bytes per terminal (default 16 MiB)\n\
            -h, --help                  Show this help"
     );
 }
@@ -30,6 +32,8 @@ fn parse_args() -> Result<Option<DaemonConfig>, String> {
     let mut max_frame_payload: Option<u32> = None;
     let mut default_fps: Option<u16> = None;
     let mut shards: Option<usize> = None;
+    let mut max_scrollback_lines: Option<usize> = None;
+    let mut max_scrollback_bytes: Option<usize> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -84,6 +88,24 @@ fn parse_args() -> Result<Option<DaemonConfig>, String> {
                 let parsed: usize = v.parse().map_err(|_| format!("invalid --shards `{v}`"))?;
                 shards = Some(parsed.max(1));
             }
+            "--max-scrollback-lines" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "--max-scrollback-lines requires a line count".to_string())?;
+                let parsed: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-scrollback-lines `{v}`"))?;
+                max_scrollback_lines = Some(parsed);
+            }
+            "--max-scrollback-bytes" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "--max-scrollback-bytes requires a byte count".to_string())?;
+                let parsed: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-scrollback-bytes `{v}`"))?;
+                max_scrollback_bytes = Some(parsed);
+            }
             other => {
                 return Err(format!("unknown argument `{other}` (use --help)"));
             }
@@ -114,6 +136,12 @@ fn parse_args() -> Result<Option<DaemonConfig>, String> {
     }
     if let Some(s) = shards {
         cfg.num_shards = s;
+    }
+    if let Some(lines) = max_scrollback_lines {
+        cfg.scrollback_limits.max_lines = Some(lines);
+    }
+    if let Some(bytes) = max_scrollback_bytes {
+        cfg.scrollback_limits.max_bytes = bytes;
     }
     Ok(Some(cfg))
 }

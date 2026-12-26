@@ -934,13 +934,13 @@ fn handle_request(
         }
         Message::ScrollbackGet {
             terminal_ref,
-            offset_from_bottom,
+            anchor,
             limit,
         } => {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             match validate_ref(&mut guard.terminals, terminal_ref) {
                 Ok(term) => {
-                    let page = term.scrollback_page(offset_from_bottom, limit);
+                    let page = term.scrollback_page(anchor, limit);
                     let _ = tx.send((request_id, page));
                 }
                 Err((code, detail)) => send_err(tx, request_id, code, Some(terminal_ref), detail),

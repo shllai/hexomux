@@ -25,11 +25,12 @@ pub use types::{
     validate_grid_dims, Capabilities, Cell, CellAttrs, CellContent, CellStyle, CellWidth,
     ClipboardTarget, Color, CursorShape, CursorState, DirtyRow, GridRow, Incarnation, KeyCode,
     KeyEventKind, Modifiers, MouseButton, MouseEventKind, MouseTrackingMode, ProgressState,
-    RowFlags, ScreenKind, SignalKind, SubscribeFlags, SubscriptionPriority, TerminalEvent,
-    TerminalId, TerminalInfo, TerminalModes, TerminalRef, TerminalState, WaitStatus,
-    MAX_ARGV_COUNT, MAX_ARG_STR_LEN, MAX_ENV_COUNT, MAX_ERROR_MSG_LEN, MAX_GRAPHEME_BYTES,
-    MAX_GRID_COLS, MAX_GRID_ROWS, MAX_HYPERLINK_URI_LEN, MAX_PASTE_LEN, MAX_PEER_NAME_LEN,
-    MAX_SCROLLBACK_PAGE_ROWS, MAX_TERMINAL_LIST_LEN, MAX_TEXT_INPUT_LEN, MAX_TITLE_LEN,
+    RowFlags, ScreenKind, ScrollbackAnchor, ScrollbackPageFlags, SignalKind, SubscribeFlags,
+    SubscriptionPriority, TerminalEvent, TerminalId, TerminalInfo, TerminalModes, TerminalRef,
+    TerminalState, WaitStatus, MAX_ARGV_COUNT, MAX_ARG_STR_LEN, MAX_ENV_COUNT, MAX_ERROR_MSG_LEN,
+    MAX_GRAPHEME_BYTES, MAX_GRID_COLS, MAX_GRID_ROWS, MAX_HYPERLINK_URI_LEN, MAX_PASTE_LEN,
+    MAX_PEER_NAME_LEN, MAX_SCROLLBACK_PAGE_ROWS, MAX_TERMINAL_LIST_LEN, MAX_TEXT_INPUT_LEN,
+    MAX_TITLE_LEN,
 };
 
 #[cfg(test)]

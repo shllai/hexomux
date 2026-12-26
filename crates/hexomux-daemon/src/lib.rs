@@ -15,6 +15,7 @@ pub use manifest::{
 pub use server::{
     run_daemon_foreground, spawn_daemon, DaemonConfig, DaemonHandle, SERVER_CAPABILITIES,
 };
+pub use shard::ScrollbackLimits;
 
 /// Default same-user Unix socket path (`${XDG_RUNTIME_DIR:-/tmp}/hexomux-<uid>/hexomux.sock`).
 pub fn default_socket_path() -> std::path::PathBuf {

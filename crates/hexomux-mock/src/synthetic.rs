@@ -1,7 +1,8 @@
 use hexomux_proto::{
     Cell, CellAttrs, CellStyle, CellWidth, Color, CursorShape, CursorState, DirtyRow, GridRow,
-    Incarnation, KeyCode, Message, Modifiers, RowFlags, ScreenKind, SignalKind, TerminalId,
-    TerminalInfo, TerminalModes, TerminalRef, TerminalState,
+    Incarnation, KeyCode, Message, Modifiers, RowFlags, ScreenKind, ScrollbackAnchor,
+    ScrollbackPageFlags, SignalKind, TerminalId, TerminalInfo, TerminalModes, TerminalRef,
+    TerminalState,
 };
 
 /// Helper for placing ASCII/Unicode/wide/grapheme content into a `GridRow`
@@ -530,16 +531,61 @@ impl SyntheticTerminal {
         }
     }
 
-    pub fn scrollback_page(&self, offset_from_bottom: u32, limit: u16) -> Message {
+    pub fn scrollback_page(&self, anchor: ScrollbackAnchor, limit: u16) -> Message {
         let total = self.scrollback.len();
-        let off = (offset_from_bottom as usize).min(total);
-        let end = total.saturating_sub(off);
-        let start = end.saturating_sub(usize::from(limit));
+        let earliest_line_id = 1u64;
+        let next_line_id = earliest_line_id + (total as u64);
+        let limit_usize = usize::from(limit);
+        let mut flags_bits = 0u16;
+
+        let (start, end) = match anchor {
+            ScrollbackAnchor::OffsetFromBottom(off) => {
+                let clamped = (off as usize).min(total);
+                let end = total.saturating_sub(clamped);
+                let start = end.saturating_sub(limit_usize);
+                (start, end)
+            }
+            ScrollbackAnchor::BeforeLineId(line_id) => {
+                if line_id <= earliest_line_id {
+                    (0, 0)
+                } else {
+                    let clamped_end = line_id.min(next_line_id);
+                    let end = (clamped_end - earliest_line_id) as usize;
+                    let start = end.saturating_sub(limit_usize);
+                    (start, end)
+                }
+            }
+            ScrollbackAnchor::FromLineId(line_id) => {
+                if line_id >= next_line_id {
+                    (total, total)
+                } else {
+                    let start = line_id.saturating_sub(earliest_line_id) as usize;
+                    let end = (start + limit_usize).min(total);
+                    (start, end)
+                }
+            }
+        };
+
         let rows = self.scrollback[start..end].to_vec();
+        if start > 0 {
+            flags_bits |= ScrollbackPageFlags::HAS_MORE_OLDER;
+        }
+        let first_line_id = if rows.is_empty() {
+            0
+        } else {
+            earliest_line_id + (start as u64)
+        };
+        let offset_from_bottom = (total.saturating_sub(end)) as u32;
+
         Message::ScrollbackPage {
             terminal_ref: self.terminal_ref,
             total_lines: total as u32,
             offset_from_bottom,
+            history_epoch: 1,
+            earliest_line_id,
+            first_line_id,
+            truncated_lines: 0,
+            flags: ScrollbackPageFlags(flags_bits),
             cols: self.cols,
             rows,
         }
