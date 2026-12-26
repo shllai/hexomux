@@ -1,0 +1,11 @@
+[package]
+name = "hexomux-proto"
+description = "Wire Protocol v1 types, binary framing, fragmentation, and Unix domain socket transport for HexoMux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
