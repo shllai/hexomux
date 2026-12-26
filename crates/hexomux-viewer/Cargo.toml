@@ -1,0 +1,20 @@
+[package]
+name = "hexomux-viewer"
+description = "Standalone software visual test viewer, fixture replayer, and live Wire Protocol v1 inspector for HexoMux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+hexomux-proto = { path = "../hexomux-proto" }
+png = "0.17"
+softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+
+[dev-dependencies]
+hexomux-mock = { path = "../hexomux-mock" }
+
+[lints]
+workspace = true

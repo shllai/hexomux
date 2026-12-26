@@ -7,6 +7,7 @@ Standalone Rust terminal multiplexer with native grid streaming and zero HexoKit
 - `docs/protocol-v1.md` — Frozen **Wire Protocol v1 (`HMXP`)** binary specification.
 - `crates/hexomux-proto` — Zero-dependency pure-Rust implementation of Wire Protocol v1 types, framing, fragmentation/reassembly, and Unix domain socket transport.
 - `crates/hexomux-mock` — Golden binary fixture corpus builder/verifier, standalone multi-terminal mock server (`hexomux-mock-server`), and smoke decoder client (`hexomux-smoke-client`).
+- `crates/hexomux-viewer` — Standalone desktop & headless software visual test viewer (`hexomux-viewer`) supporting offline `.hmx` fixture replay and live Unix-socket inspection with zero HexoKit or browser dependency.
 - `fixtures/v1/` — Checked-in deterministic binary `.hmx` wire fixtures covering normal/alternate screens, truecolor, wide CJK, emoji/graphemes, soft wraps, cursor shapes, and interleaved fragmented streams.
 
 ## Quickstart
@@ -34,3 +35,28 @@ Regenerate the deterministic golden fixtures (verified byte-for-byte in `cargo t
 ```bash
 cargo run -p hexomux-mock --bin gen-fixtures
 ```
+
+## Standalone Visual Test Viewer (`hexomux-viewer`)
+
+Replay any golden v1 `.hmx` fixture offline in a standalone desktop window (no server required):
+
+```bash
+cargo run -p hexomux-viewer --bin hexomux-viewer -- \
+  --fixture fixtures/v1/interleaved_streams_and_fragmentation.hmx
+```
+
+Connect live to a running `hexomux` or `hexomux-mock-server` Unix domain socket:
+
+```bash
+cargo run -p hexomux-viewer --bin hexomux-viewer -- \
+  --socket /tmp/hexomux-mock.sock
+```
+
+Render headless PNG screenshots of all golden fixtures (for CI / visual truth inspection without a display):
+
+```bash
+cargo run -p hexomux-viewer --bin hexomux-viewer -- \
+  --fixture fixtures/v1 --headless --dirty-overlay --width-overlay --out-dir /tmp/hexomux-shots
+```
+
+Interactive inspector controls: `Space` play/pause, `Left`/`Right` (or `,`/`.`) step frames, `Home`/`End` jump, `D` dirty-row highlight, `W` wide CJK/spacer/grapheme/wrap overlay, `S` DEC 2026 synchronized-output redraw gate, `M` multi-terminal tiled vs single view, `I` inspector panel, `Tab` cycle terminal, `PgUp`/`PgDn` tile pages, `+/-` scale, `P` save PNG, `T` live keyboard input mode (`Esc` exits).

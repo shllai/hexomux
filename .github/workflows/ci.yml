@@ -53,3 +53,32 @@ jobs:
             sleep 0.05
           done
           ./target/debug/hexomux-smoke-client --socket "$SOCK" --frames 300 --timeout-secs 10
+
+      - name: Standalone visual viewer headless verification (fixtures + live socket)
+        run: |
+          set -euo pipefail
+          SHOT_DIR="${RUNNER_TEMP}/hexomux-viewer-shots"
+          mkdir -p "$SHOT_DIR"
+          ./target/debug/hexomux-viewer \
+            --fixture fixtures/v1 \
+            --headless \
+            --dirty-overlay \
+            --width-overlay \
+            --out-dir "$SHOT_DIR"
+          test "$(ls -1 "$SHOT_DIR"/*.png | wc -l)" -eq 7
+
+          SOCK="${RUNNER_TEMP}/hexomux-ci-viewer.sock"
+          ./target/debug/hexomux-mock-server --socket "$SOCK" --terminals 16 --fps 30 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true; wait "$SERVER_PID" 2>/dev/null || true; rm -f "$SOCK"' EXIT
+          for _ in $(seq 1 50); do
+            [ -S "$SOCK" ] && break
+            sleep 0.05
+          done
+          ./target/debug/hexomux-viewer \
+            --socket "$SOCK" \
+            --headless \
+            --frames 24 \
+            --dirty-overlay \
+            --out "$SHOT_DIR/live_16.png"
+          test -s "$SHOT_DIR/live_16.png"

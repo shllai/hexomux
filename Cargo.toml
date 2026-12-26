@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/hexomux-proto",
     "crates/hexomux-mock",
+    "crates/hexomux-viewer",
 ]
 
 [workspace.package]
