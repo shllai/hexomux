@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -294,6 +294,15 @@ fn parse_signal_kind(raw: &str) -> Result<SignalKind, String> {
                 Err(format!("unknown signal `{raw}`"))
             }
         }
+    }
+}
+
+fn write_stdout_line(text: &str) -> Result<(), String> {
+    let mut out = io::stdout().lock();
+    match writeln!(out, "{text}") {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(format!("stdout write failed: {err}")),
     }
 }
 
@@ -678,11 +687,11 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                     text: cap.plain_text(),
                 };
                 let out = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
-                println!("{out}");
+                write_stdout_line(&out)?;
             } else if ansi {
-                println!("{}", cap.ansi_text());
+                write_stdout_line(&cap.ansi_text())?;
             } else {
-                println!("{}", cap.plain_text());
+                write_stdout_line(&cap.plain_text())?;
             }
             Ok(ExitCode::SUCCESS)
         }

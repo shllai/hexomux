@@ -253,7 +253,8 @@ if [[ "$EDITOR_KIND" == "vim" ]]; then
   hmx send "$T_EDITOR" --paste $'Pasted Line 1\nPasted Line 2 🚀'
   hmx wait "$T_EDITOR" --text "Pasted Line 2" --timeout-ms 5000 >/dev/null
   echo "--- Live read-only capture of $EDITOR_KIND ($T_EDITOR) before saving ---"
-  hmx capture "$T_EDITOR" | head -n 6
+  ED_CAP="$(hmx capture "$T_EDITOR")"
+  printf '%s\n' "$ED_CAP" | head -n 6
   echo "--------------------------------------------------------------------"
   hmx send "$T_EDITOR" --key Escape
   hmx send "$T_EDITOR" ":wq" --enter
