@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use ghostty_vt::key::{Action, Encoder as KeyEncoder, Event as KeyEvent, Key, Mods};
+use ghostty_vt::key::{Action, Encoder as KeyEncoder, Event as KeyEvent, Key, Mods, OptionAsAlt};
 use ghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RowIterator};
 use ghostty_vt::screen::{CellContentTag, CellWide, Screen};
 use ghostty_vt::style::{PaletteIndex, RgbColor, StyleColor, Underline};
@@ -309,6 +309,9 @@ impl VtEngine {
         }
 
         self.key_encoder.set_options_from_terminal(&self.term);
+        // On macOS, libghostty-vt resets macos_option_as_alt to False in set_options_from_terminal;
+        // protocol Modifiers::ALT explicitly represents Alt/Meta Escape-prefix semantics.
+        self.key_encoder.set_macos_option_as_alt(OptionAsAlt::True);
         let mut ev = KeyEvent::new().map_err(|e| format!("ghostty KeyEvent::new failed: {e}"))?;
         ev.set_action(match event_kind {
             KeyEventKind::Press => Action::Press,
