@@ -2,9 +2,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use hexomux_proto::Message;
+#[cfg(feature = "gpu")]
+use hexomux_viewer::{compare_pixel_buffers, GpuBackendConfig, GpuRenderer};
 use hexomux_viewer::{
-    list_fixture_files, load_fixture_file, render_viewer_frame, run_desktop_viewer, LiveClient,
-    LiveClientConfig, PixelBuffer, RenderOptions, Theme, WindowConfig,
+    list_fixture_files, load_fixture_file, render_viewer_frame_with_max_tiles, run_desktop_viewer,
+    LiveClient, LiveClientConfig, PixelBuffer, RenderOptions, Theme, WindowConfig,
+    MAX_TILES_PER_PAGE,
 };
 
 enum Source {
@@ -50,6 +53,10 @@ fn print_usage() {
          \t--no-sync-gate           Bypass DEC mode 2026 synchronized-output redraw hold\n\
          \t--single                 Start in single focused terminal view\n\
          \t--multi                  Start in multi-terminal tiled view (default)\n\
+         \t--max-tiles <N>          Max simultaneous tiles per page in multi-view (default: 16)\n\
+         \t--gpu                    Enable optional wgpu shared-atlas GPU backend (build with --features gpu)\n\
+         \t--no-dirty-batch         Disable GPU dirty-row batching (force full GPU redraw per frame)\n\
+         \t--visual-diff            In --headless --gpu mode, verify pixel diff vs HV1 software reference\n\
          \t-h, --help               Print this help message"
     );
 }
@@ -66,6 +73,10 @@ fn main() {
     let mut height: u32 = 720;
     let mut replay_fps: u16 = 4;
     let mut subscribe_limit: usize = 256;
+    let mut max_tiles: usize = MAX_TILES_PER_PAGE;
+    let mut use_gpu = false;
+    let mut gpu_dirty_batching = true;
+    let mut visual_diff = false;
     let mut opts = RenderOptions::default();
 
     let mut args = std::env::args().skip(1);
@@ -120,6 +131,12 @@ fn main() {
             "--no-sync-gate" => opts.respect_sync_output = false,
             "--single" => opts.multi_view = false,
             "--multi" => opts.multi_view = true,
+            "--max-tiles" => {
+                max_tiles = parse_arg(&next_val(&mut args, "--max-tiles"), "--max-tiles");
+            }
+            "--gpu" => use_gpu = true,
+            "--no-dirty-batch" => gpu_dirty_batching = false,
+            "--visual-diff" => visual_diff = true,
             other => {
                 eprintln!("unknown argument: {other}");
                 print_usage();
@@ -146,6 +163,10 @@ fn main() {
         height,
         replay_fps,
         subscribe_limit,
+        max_tiles,
+        use_gpu,
+        gpu_dirty_batching,
+        visual_diff,
         opts,
     ) {
         eprintln!("hexomux-viewer error: {err}");
@@ -166,9 +187,74 @@ fn run(
     height: u32,
     replay_fps: u16,
     subscribe_limit: usize,
+    max_tiles: usize,
+    use_gpu: bool,
+    gpu_dirty_batching: bool,
+    visual_diff: bool,
     opts: RenderOptions,
 ) -> Result<(), String> {
+    #[cfg(not(feature = "gpu"))]
+    if use_gpu || visual_diff {
+        return Err(
+            "GPU backend not compiled in; rebuild with `cargo run -p hexomux-viewer --features gpu ...`"
+                .into(),
+        );
+    }
+
     let theme = Theme::default();
+
+    #[cfg(feature = "gpu")]
+    let mut gpu_renderer = if headless && use_gpu {
+        let r = GpuRenderer::new(GpuBackendConfig {
+            width: width.max(1),
+            height: height.max(1),
+            dirty_batching: gpu_dirty_batching,
+            ..GpuBackendConfig::default()
+        })?;
+        eprintln!(
+            "[gpu] adapter='{}' backend={} type={} atlas={}x{} dirty_batch={}",
+            r.adapter_info().name,
+            r.adapter_info().backend,
+            r.adapter_info().device_type,
+            GpuBackendConfig::default().atlas_width,
+            GpuBackendConfig::default().atlas_height,
+            gpu_dirty_batching,
+        );
+        Some(r)
+    } else {
+        None
+    };
+
+    let render_headless = |state: &hexomux_viewer::ViewerState,
+                           fb: &mut PixelBuffer,
+                           #[cfg(feature = "gpu")] gpu: &mut Option<GpuRenderer>|
+     -> Result<String, String> {
+        #[cfg(feature = "gpu")]
+        if let Some(ref mut gr) = gpu {
+            let (_hit, stats) = gr.render_viewer_frame(state, &opts, &theme, max_tiles)?;
+            let gpu_fb = gr.readback_to_pixel_buffer()?;
+            let mut note = format!(
+                "gpu={:.2}ms inst={} dirty={}/{} atlas={}",
+                stats.total_frame_us as f64 / 1000.0,
+                stats.instances_drawn,
+                stats.dirty_rows_drawn,
+                stats.total_visible_rows,
+                stats.atlas_glyph_count
+            );
+            if visual_diff {
+                render_viewer_frame_with_max_tiles(state, &opts, &theme, max_tiles, fb);
+                let diff = compare_pixel_buffers(fb, &gpu_fb);
+                note.push_str(&format!(
+                    " diff={}/{} (max_d={})",
+                    diff.differing_pixels, diff.total_pixels, diff.max_channel_delta
+                ));
+            }
+            *fb = gpu_fb;
+            return Ok(note);
+        }
+        render_viewer_frame_with_max_tiles(state, &opts, &theme, max_tiles, fb);
+        Ok("sw".into())
+    };
 
     match source {
         Source::Fixture(path) => {
@@ -186,7 +272,10 @@ fn run(
                 for file in &files {
                     let mut state = load_fixture_file(file)?;
                     apply_frame_target(&mut state, &frame_target, true);
-                    render_viewer_frame(&state, &opts, &theme, &mut fb);
+                    #[cfg(feature = "gpu")]
+                    let note = render_headless(&state, &mut fb, &mut gpu_renderer)?;
+                    #[cfg(not(feature = "gpu"))]
+                    let note = render_headless(&state, &mut fb)?;
                     if let Some(ref dir) = out_dir {
                         let stem = file
                             .file_stem()
@@ -195,25 +284,27 @@ fn run(
                         let png_path = dir.join(format!("{stem}.png"));
                         fb.save_png(&png_path)?;
                         println!(
-                            "rendered {} -> {} ({}x{}, frame {}/{})",
+                            "rendered {} -> {} ({}x{}, frame {}/{}, {})",
                             file.display(),
                             png_path.display(),
                             fb.width(),
                             fb.height(),
                             state.cursor_index + 1,
-                            state.timeline.len()
+                            state.timeline.len(),
+                            note
                         );
                     } else {
                         let png = fb.encode_png()?;
                         println!(
-                            "verified {} ({}x{}, png={}B, frame {}/{}, terminals={})",
+                            "verified {} ({}x{}, png={}B, frame {}/{}, terminals={}, {})",
                             file.display(),
                             fb.width(),
                             fb.height(),
                             png.len(),
                             state.cursor_index + 1,
                             state.timeline.len(),
-                            state.terminal_count()
+                            state.terminal_count(),
+                            note
                         );
                     }
                 }
@@ -225,40 +316,52 @@ fn run(
 
             if headless {
                 let mut fb = PixelBuffer::new(width.max(1), height.max(1), theme.canvas_bg);
-                render_viewer_frame(&state, &opts, &theme, &mut fb);
+                #[cfg(feature = "gpu")]
+                let note = render_headless(&state, &mut fb, &mut gpu_renderer)?;
+                #[cfg(not(feature = "gpu"))]
+                let note = render_headless(&state, &mut fb)?;
                 if let Some(out) = out_file {
                     fb.save_png(&out)?;
                     println!(
-                        "saved {} ({}x{}, frame {}/{}, terminals={})",
+                        "saved {} ({}x{}, frame {}/{}, terminals={}, {})",
                         out.display(),
                         fb.width(),
                         fb.height(),
                         state.cursor_index + 1,
                         state.timeline.len(),
-                        state.terminal_count()
+                        state.terminal_count(),
+                        note
                     );
                 } else {
                     let png = fb.encode_png()?;
                     println!(
-                        "rendered {} ({}x{}, png={}B, frame {}/{}, terminals={})",
+                        "rendered {} ({}x{}, png={}B, frame {}/{}, terminals={}, {})",
                         path.display(),
                         fb.width(),
                         fb.height(),
                         png.len(),
                         state.cursor_index + 1,
                         state.timeline.len(),
-                        state.terminal_count()
+                        state.terminal_count(),
+                        note
                     );
                 }
                 Ok(())
             } else {
                 let win_cfg = WindowConfig {
-                    title: format!("HexoMux Viewer — Replay: {}", path.display()),
+                    title: format!(
+                        "HexoMux Viewer ({}) — Replay: {}",
+                        if use_gpu { "GPU wgpu" } else { "SW" },
+                        path.display()
+                    ),
                     width,
                     height,
                     replay_fps,
                     options: opts,
                     screenshot_dir: PathBuf::from("."),
+                    use_gpu,
+                    gpu_dirty_batching,
+                    max_tiles_per_page: max_tiles,
                 };
                 run_desktop_viewer(state, None, win_cfg)
             }
@@ -290,39 +393,51 @@ fn run(
                     }
                 }
                 let mut fb = PixelBuffer::new(width.max(1), height.max(1), theme.canvas_bg);
-                render_viewer_frame(&state, &opts, &theme, &mut fb);
+                #[cfg(feature = "gpu")]
+                let note = render_headless(&state, &mut fb, &mut gpu_renderer)?;
+                #[cfg(not(feature = "gpu"))]
+                let note = render_headless(&state, &mut fb)?;
                 if let Some(out) = out_file {
                     fb.save_png(&out)?;
                     println!(
-                        "live captured {} -> {} ({}x{}, grid_frames={}, terminals={})",
+                        "live captured {} -> {} ({}x{}, grid_frames={}, terminals={}, {})",
                         sock.display(),
                         out.display(),
                         fb.width(),
                         fb.height(),
                         grid_frames,
-                        state.terminal_count()
+                        state.terminal_count(),
+                        note
                     );
                 } else {
                     let png = fb.encode_png()?;
                     println!(
-                        "live verified {} ({}x{}, png={}B, grid_frames={}, terminals={})",
+                        "live verified {} ({}x{}, png={}B, grid_frames={}, terminals={}, {})",
                         sock.display(),
                         fb.width(),
                         fb.height(),
                         png.len(),
                         grid_frames,
-                        state.terminal_count()
+                        state.terminal_count(),
+                        note
                     );
                 }
                 Ok(())
             } else {
                 let win_cfg = WindowConfig {
-                    title: format!("HexoMux Viewer — Live: {}", sock.display()),
+                    title: format!(
+                        "HexoMux Viewer ({}) — Live: {}",
+                        if use_gpu { "GPU wgpu" } else { "SW" },
+                        sock.display()
+                    ),
                     width,
                     height,
                     replay_fps,
                     options: opts,
                     screenshot_dir: PathBuf::from("."),
+                    use_gpu,
+                    gpu_dirty_batching,
+                    max_tiles_per_page: max_tiles,
                 };
                 run_desktop_viewer(state, Some(client), win_cfg)
             }

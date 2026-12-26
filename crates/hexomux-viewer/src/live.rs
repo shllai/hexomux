@@ -51,6 +51,7 @@ pub enum LiveEvent {
 
 /// Live Wire Protocol v1 client connected to a `hexomux` or `hexomux-mock-server` UDS.
 pub struct LiveClient {
+    config: LiveClientConfig,
     pub server_name: String,
     pub negotiated_capabilities: Capabilities,
     pub negotiated_max_frame_payload: u32,
@@ -66,6 +67,17 @@ impl LiveClient {
     /// Connect to `config.socket_path`, negotiate Wire Protocol v1, list & subscribe to terminals,
     /// and start the background frame reader thread.
     pub fn connect(config: &LiveClientConfig) -> Result<(Self, ViewerState), String> {
+        let client = Self::establish(config)?;
+        let state = ViewerState::new_live(
+            config.socket_path.display().to_string(),
+            client.server_name.clone(),
+            client.negotiated_capabilities,
+            client.negotiated_max_frame_payload,
+        );
+        Ok((client, state))
+    }
+
+    fn establish(config: &LiveClientConfig) -> Result<Self, String> {
         let stream = connect_unix_stream(&config.socket_path)
             .map_err(|e| format!("connect {}: {e}", config.socket_path.display()))?;
         stream
@@ -182,14 +194,8 @@ impl LiveClient {
             reader_loop(reader_stream, max_payload, start, tx, stop_reader);
         });
 
-        let state = ViewerState::new_live(
-            config.socket_path.display().to_string(),
-            server_name.clone(),
-            negotiated_capabilities,
-            negotiated_max_frame_payload,
-        );
-
-        let client = Self {
+        Ok(Self {
+            config: config.clone(),
             server_name,
             negotiated_capabilities,
             negotiated_max_frame_payload,
@@ -199,8 +205,24 @@ impl LiveClient {
             rx,
             stop,
             reader_thread: Some(reader_thread),
-        };
-        Ok((client, state))
+        })
+    }
+
+    /// Re-establish the Unix domain socket connection, renegotiate Wire Protocol v1,
+    /// re-subscribe to all live terminals, and update `state` seamlessly.
+    pub fn reconnect(&mut self, state: &mut ViewerState) -> Result<(), String> {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+        let fresh = Self::establish(&self.config)?;
+        state.mark_reconnected(
+            fresh.server_name.clone(),
+            fresh.negotiated_capabilities,
+            fresh.negotiated_max_frame_payload,
+        );
+        *self = fresh;
+        Ok(())
     }
 
     pub fn socket_label(path: &Path) -> String {
@@ -326,6 +348,21 @@ impl LiveClient {
         self.send(&Message::Resync {
             terminal_ref,
             last_seen_seq,
+        })
+    }
+
+    pub fn send_resize(
+        &self,
+        terminal_ref: TerminalRef,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), String> {
+        self.send(&Message::Resize {
+            terminal_ref,
+            cols,
+            rows,
+            cell_width_px: 8,
+            cell_height_px: 16,
         })
     }
 

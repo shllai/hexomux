@@ -50,6 +50,8 @@ pub struct GridPresentation {
     pub base_seq: Option<u64>,
     pub rows_data: Vec<GridRow>,
     pub dirty_rows: Vec<u16>,
+    /// Monotonic `frame_seq` when each row was last modified (used for exact GPU dirty-row batching).
+    pub row_modified_seq: Vec<u64>,
     pub was_snapshot: bool,
 }
 
@@ -115,6 +117,7 @@ impl TerminalBuffer {
             base_seq: None,
             rows_data,
             dirty_rows,
+            row_modified_seq: vec![frame_seq; usize::from(rows)],
             was_snapshot: true,
         };
         let sync_active = (modes.0 & TerminalModes::SYNCHRONIZED_OUTPUT) != 0;
@@ -182,6 +185,7 @@ impl TerminalBuffer {
             base_seq: None,
             rows_data,
             dirty_rows,
+            row_modified_seq: vec![frame_seq; usize::from(rows)],
             was_snapshot: true,
         };
         self.last_update_ts_ms = timestamp_ms;
@@ -225,8 +229,14 @@ impl TerminalBuffer {
 
         if self.live.cols != cols || self.live.rows != rows {
             self.live.rows_data = vec![GridRow::blank(cols); usize::from(rows)];
+            self.live.row_modified_seq = vec![frame_seq; usize::from(rows)];
             self.live.cols = cols;
             self.live.rows = rows;
+        }
+        if self.live.row_modified_seq.len() != self.live.rows_data.len() {
+            self.live
+                .row_modified_seq
+                .resize(self.live.rows_data.len(), frame_seq);
         }
 
         let mut dirty_indices = Vec::with_capacity(dirty_rows.len());
@@ -234,6 +244,7 @@ impl TerminalBuffer {
             let idx = usize::from(dr.row_index);
             if idx < self.live.rows_data.len() {
                 self.live.rows_data[idx] = dr.row.clone();
+                self.live.row_modified_seq[idx] = frame_seq;
                 dirty_indices.push(dr.row_index);
             }
         }
@@ -537,6 +548,34 @@ impl ViewerState {
             *connected = false;
         }
         self.status_notice = Some(reason.into());
+    }
+
+    pub fn mark_reconnected(
+        &mut self,
+        server_name: impl Into<String>,
+        negotiated_capabilities: Capabilities,
+        max_frame_payload_len: u32,
+    ) {
+        let srv = server_name.into();
+        if let ViewerMode::Live {
+            ref mut connected,
+            server_name: ref mut mode_srv,
+            negotiated_capabilities: ref mut mode_caps,
+            ..
+        } = self.mode
+        {
+            *connected = true;
+            *mode_srv = srv.clone();
+            *mode_caps = negotiated_capabilities;
+        }
+        self.handshake = Some(HandshakeSummary {
+            negotiated_version: hexomux_proto::PROTOCOL_VERSION_V1,
+            negotiated_capabilities,
+            max_frame_payload_len,
+            server_name: srv,
+        });
+        self.pending_resyncs.clear();
+        self.status_notice = Some("Reconnected to live Wire Protocol v1 socket".into());
     }
 
     /// Push a newly received live message into the timeline.

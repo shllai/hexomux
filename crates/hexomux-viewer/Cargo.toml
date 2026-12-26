@@ -7,14 +7,27 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+gpu = ["dep:wgpu", "dep:pollster"]
+bench = ["gpu", "dep:hexomux-mock"]
+
 [dependencies]
+hexomux-mock = { path = "../hexomux-mock", optional = true }
 hexomux-proto = { path = "../hexomux-proto" }
 png = "0.17"
+pollster = { version = "0.4", optional = true }
 softbuffer = { version = "0.4", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+wgpu = { version = "23", optional = true }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
 
 [dev-dependencies]
 hexomux-mock = { path = "../hexomux-mock" }
+
+[[bin]]
+name = "hexomux-gpu-bench"
+path = "src/bin/hexomux-gpu-bench.rs"
+required-features = ["bench"]
 
 [lints]
 workspace = true

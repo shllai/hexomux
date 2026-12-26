@@ -793,3 +793,308 @@ fn live_viewer_connects_to_mock_server_streams_multi_terminal_and_renders_png() 
     drop(client);
     server.shutdown();
 }
+
+#[cfg(feature = "gpu")]
+mod gpu_tests {
+    use super::*;
+    use crate::gpu::{compare_pixel_buffers, GpuBackendConfig, GpuRenderer};
+    use crate::renderer::{render_tiled_grids_only, MAX_TILES_PER_PAGE};
+
+    #[test]
+    fn gpu_matches_software_reference_bit_for_bit_across_all_golden_fixtures() {
+        let dir = fixtures_dir();
+        let files = list_fixture_files(&dir).unwrap();
+        assert_eq!(files.len(), 7);
+
+        let theme = Theme::default();
+        let opts = RenderOptions {
+            show_dirty_rows: false,
+            show_width_overlay: false,
+            show_inspector: true,
+            multi_view: true,
+            ..RenderOptions::default()
+        };
+        let mut gpu = GpuRenderer::new(GpuBackendConfig {
+            width: 1180,
+            height: 720,
+            dirty_batching: true,
+            ..GpuBackendConfig::default()
+        })
+        .unwrap();
+        let mut sw_fb = PixelBuffer::new(1180, 720, theme.canvas_bg);
+
+        for file in &files {
+            let mut state = load_fixture_file(file).unwrap();
+            // Replay every timeline entry incrementally to verify BOTH initial full draws
+            // and incremental dirty-row batching match HV1 bit-for-bit!
+            state.seek_first();
+            gpu.invalidate();
+            loop {
+                render_viewer_frame(&state, &opts, &theme, &mut sw_fb);
+                let (_hit, _stats) = gpu
+                    .render_viewer_frame(&state, &opts, &theme, MAX_TILES_PER_PAGE)
+                    .unwrap();
+                let gpu_fb = gpu.readback_to_pixel_buffer().unwrap();
+                let diff = compare_pixel_buffers(&sw_fb, &gpu_fb);
+                assert_eq!(
+                    diff.differing_pixels,
+                    0,
+                    "visual diff on {} frame {}: {:?} (max_d={})",
+                    file.display(),
+                    state.cursor_index,
+                    diff.first_diff,
+                    diff.max_channel_delta
+                );
+                if !state.step_forward() {
+                    break;
+                }
+            }
+        }
+        assert!(gpu.atlas_glyph_count() > 60);
+    }
+
+    #[test]
+    fn gpu_strict_viewport_clipping_and_wide_glyphs_match_software_reference() {
+        let theme = Theme::default();
+        let mut state = load_fixture_file(&fixtures_dir().join("wide_cjk_and_wraps.hmx")).unwrap();
+        state.seek_last();
+        let term = state.focused_buffer().unwrap();
+
+        let opts = RenderOptions {
+            scale: 1,
+            show_dirty_rows: false,
+            show_width_overlay: false,
+            ..RenderOptions::default()
+        };
+        let clip = Rect::new(20, 14, 93, 47); // deliberately slices mid-glyph horizontally & vertically
+        let sentinel = Rgb::new(0x12, 0x34, 0x56);
+
+        let mut sw_fb = PixelBuffer::new(220, 120, sentinel);
+        render_terminal_grid(term, 15, 10, clip, &opts, &theme, true, &mut sw_fb);
+
+        let mut gpu = GpuRenderer::new(GpuBackendConfig {
+            width: 220,
+            height: 120,
+            ..GpuBackendConfig::default()
+        })
+        .unwrap();
+        gpu.render_grid_presentation(
+            term.presented(true),
+            15,
+            10,
+            clip,
+            &opts,
+            &theme,
+            true,
+            sentinel,
+        )
+        .unwrap();
+        let gpu_fb = gpu.readback_to_pixel_buffer().unwrap();
+
+        let diff = compare_pixel_buffers(&sw_fb, &gpu_fb);
+        assert_eq!(
+            diff.differing_pixels, 0,
+            "strict clip diff: {:?}",
+            diff.first_diff
+        );
+        // Verify sentinel outside clip is completely untouched on GPU too.
+        for y in 0..120u32 {
+            for x in 0..220u32 {
+                if !clip.contains(x as i32, y as i32) {
+                    assert_eq!(gpu_fb.pixel_at(x, y).unwrap(), sentinel);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_context_loss_and_recovery_restores_zero_diff_output() {
+        let theme = Theme::default();
+        let opts = RenderOptions::default();
+        let mut state = load_fixture_file(&fixtures_dir().join("truecolor_gradient.hmx")).unwrap();
+        state.seek_last();
+
+        let mut sw_fb = PixelBuffer::new(1024, 600, theme.canvas_bg);
+        render_viewer_frame(&state, &opts, &theme, &mut sw_fb);
+
+        let mut gpu = GpuRenderer::new(GpuBackendConfig {
+            width: 1024,
+            height: 600,
+            dirty_batching: true,
+            ..GpuBackendConfig::default()
+        })
+        .unwrap();
+        gpu.render_viewer_frame(&state, &opts, &theme, MAX_TILES_PER_PAGE)
+            .unwrap();
+        let pre_fb = gpu.readback_to_pixel_buffer().unwrap();
+        assert_eq!(compare_pixel_buffers(&sw_fb, &pre_fb).differing_pixels, 0);
+
+        // Simulate catastrophic GPU context loss (VK_ERROR_DEVICE_LOST / driver reset).
+        gpu.simulate_context_loss();
+        assert!(gpu.is_context_lost());
+        assert!(gpu
+            .render_viewer_frame(&state, &opts, &theme, MAX_TILES_PER_PAGE)
+            .is_err());
+
+        // Recover GPU device, pipelines, shared glyph atlas, and retained compositing target.
+        let recovery_time = gpu.recover().unwrap();
+        assert!(!gpu.is_context_lost());
+        assert!(recovery_time < Duration::from_secs(5));
+
+        let (_hit, stats) = gpu
+            .render_viewer_frame(&state, &opts, &theme, MAX_TILES_PER_PAGE)
+            .unwrap();
+        assert!(stats.full_redraw);
+        assert!(stats.atlas_glyph_count > 40);
+
+        let post_fb = gpu.readback_to_pixel_buffer().unwrap();
+        let diff = compare_pixel_buffers(&sw_fb, &post_fb);
+        assert_eq!(
+            diff.differing_pixels, 0,
+            "post-recovery visual diff: {:?}",
+            diff.first_diff
+        );
+    }
+
+    #[test]
+    fn gpu_live_16_terminals_input_resize_and_reconnect_over_wire_v1() {
+        let tmp = std::env::temp_dir().join(format!(
+            "hexomux-gpu-live-16-test-{}.sock",
+            std::process::id()
+        ));
+        let make_srv = |path: &std::path::PathBuf| {
+            let mut srv_cfg = MockServerConfig::new(path);
+            srv_cfg.initial_terminals = 16;
+            srv_cfg.fps = 30;
+            srv_cfg.cols = 80;
+            srv_cfg.rows = 24;
+            MockServer::start(srv_cfg).unwrap()
+        };
+        let server = make_srv(&tmp);
+
+        let live_cfg = LiveClientConfig::new(server.socket_path());
+        let (mut client, mut state) = LiveClient::connect(&live_cfg).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.terminal_count() < 16 && Instant::now() < deadline {
+            client.wait_into(&mut state, true, Duration::from_millis(30));
+        }
+        assert_eq!(state.terminal_count(), 16);
+
+        let theme = Theme::default();
+        let opts = RenderOptions {
+            show_dirty_rows: false,
+            show_width_overlay: false,
+            show_inspector: false,
+            multi_view: true,
+            playing: true,
+            ..RenderOptions::default()
+        };
+        let mut gpu = GpuRenderer::new(GpuBackendConfig {
+            width: 1280,
+            height: 760,
+            dirty_batching: true,
+            ..GpuBackendConfig::default()
+        })
+        .unwrap();
+        let mut sw_fb = PixelBuffer::new(1280, 760, theme.canvas_bg);
+
+        // 1. Initial full GPU render of 16 live tiled grids
+        {
+            let terms = state.ordered_terminals();
+            let (_hits, stats0) = gpu
+                .render_tiled_grids_only(&terms, state.focused_terminal, &opts, &theme)
+                .unwrap();
+            assert!(stats0.full_redraw);
+            render_tiled_grids_only(&terms, state.focused_terminal, &opts, &theme, &mut sw_fb);
+            let gpu_fb = gpu.readback_to_pixel_buffer().unwrap();
+            assert_eq!(compare_pixel_buffers(&sw_fb, &gpu_fb).differing_pixels, 0);
+        }
+
+        // 2. Live interactive INPUT over Wire Protocol v1 + incremental dirty-row GPU batch
+        let focused = state.focused_buffer().unwrap().terminal_ref;
+        client.send_input_text(focused, "gpu-ping").unwrap();
+        let wait_input = Instant::now() + Duration::from_secs(3);
+        let mut saw_echo = false;
+        while Instant::now() < wait_input {
+            client.wait_into(&mut state, true, Duration::from_millis(25));
+            let terms = state.ordered_terminals();
+            let (_hits, stats) = gpu
+                .render_tiled_grids_only(&terms, state.focused_terminal, &opts, &theme)
+                .unwrap();
+            assert!(!stats.full_redraw);
+            // Check row 2 of focused terminal for "gpu-ping" echo
+            if let Some(buf) = state.focused_buffer() {
+                let row2: String = buf.live.rows_data[2]
+                    .cells
+                    .iter()
+                    .filter_map(|c| match c.content {
+                        hexomux_proto::CellContent::Char(ch) => Some(ch),
+                        _ => None,
+                    })
+                    .collect();
+                if row2.contains("gpu-ping") {
+                    saw_echo = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_echo, "did not observe live input echo over Wire v1");
+        {
+            let terms = state.ordered_terminals();
+            render_tiled_grids_only(&terms, state.focused_terminal, &opts, &theme, &mut sw_fb);
+            let gpu_fb = gpu.readback_to_pixel_buffer().unwrap();
+            let diff = compare_pixel_buffers(&sw_fb, &gpu_fb);
+            assert_eq!(
+                diff.differing_pixels, 0,
+                "incremental dirty-row GPU diff after live input: {:?}",
+                diff.first_diff
+            );
+        }
+
+        // 3. Live RESIZE over Wire Protocol v1 (80x24 -> 96x28)
+        client.send_resize(focused, 96, 28).unwrap();
+        let wait_resize = Instant::now() + Duration::from_secs(3);
+        let mut saw_resize = false;
+        while Instant::now() < wait_resize {
+            client.wait_into(&mut state, true, Duration::from_millis(25));
+            if let Some(buf) = state.focused_buffer() {
+                if buf.live.cols == 96 && buf.live.rows == 28 {
+                    saw_resize = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_resize, "did not observe live RESIZE snapshot");
+        {
+            let terms = state.ordered_terminals();
+            gpu.render_tiled_grids_only(&terms, state.focused_terminal, &opts, &theme)
+                .unwrap();
+            render_tiled_grids_only(&terms, state.focused_terminal, &opts, &theme, &mut sw_fb);
+            let gpu_fb = gpu.readback_to_pixel_buffer().unwrap();
+            assert_eq!(compare_pixel_buffers(&sw_fb, &gpu_fb).differing_pixels, 0);
+        }
+
+        // 4. Live RECONNECT after server restart on the same UDS path
+        server.shutdown();
+        let server2 = make_srv(&tmp);
+        client.reconnect(&mut state).unwrap();
+        let wait_reconn = Instant::now() + Duration::from_secs(3);
+        let before_msgs = state.total_messages_seen;
+        while state.total_messages_seen < before_msgs + 16 && Instant::now() < wait_reconn {
+            client.wait_into(&mut state, true, Duration::from_millis(25));
+        }
+        assert!(state.total_messages_seen >= before_msgs + 16);
+        {
+            let terms = state.ordered_terminals();
+            gpu.render_tiled_grids_only(&terms, state.focused_terminal, &opts, &theme)
+                .unwrap();
+            render_tiled_grids_only(&terms, state.focused_terminal, &opts, &theme, &mut sw_fb);
+            let gpu_fb = gpu.readback_to_pixel_buffer().unwrap();
+            assert_eq!(compare_pixel_buffers(&sw_fb, &gpu_fb).differing_pixels, 0);
+        }
+
+        drop(client);
+        server2.shutdown();
+    }
+}

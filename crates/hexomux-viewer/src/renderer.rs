@@ -13,9 +13,9 @@ use crate::state::{GridPresentation, TerminalBuffer, ViewerMode, ViewerState};
 
 /// Maximum number of terminal tiles displayed simultaneously per page in multi-terminal view.
 pub const MAX_TILES_PER_PAGE: usize = 16;
-const TOOLBAR_H: i32 = 30;
-const INSPECTOR_W: i32 = 316;
-const TILE_HEADER_H: i32 = 20;
+pub(crate) const TOOLBAR_H: i32 = 30;
+pub(crate) const INSPECTOR_W: i32 = 316;
+pub(crate) const TILE_HEADER_H: i32 = 20;
 
 /// Clickable inspector toolbar action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -450,7 +450,7 @@ pub fn render_grid_presentation(
     }
 }
 
-fn resolve_cell_colors(
+pub(crate) fn resolve_cell_colors(
     fg_raw: Color,
     bg_raw: Color,
     attrs: CellAttrs,
@@ -558,6 +558,18 @@ pub fn render_viewer_frame(
     theme: &Theme,
     buf: &mut PixelBuffer,
 ) -> LayoutHitMap {
+    render_viewer_frame_with_max_tiles(state, opts, theme, MAX_TILES_PER_PAGE, buf)
+}
+
+/// Render the full viewer frame allowing up to `max_tiles_per_page` simultaneous tiled terminals.
+pub fn render_viewer_frame_with_max_tiles(
+    state: &ViewerState,
+    opts: &RenderOptions,
+    theme: &Theme,
+    max_tiles_per_page: usize,
+    buf: &mut PixelBuffer,
+) -> LayoutHitMap {
+    let max_tiles = max_tiles_per_page.max(1);
     let mut hit = LayoutHitMap::default();
     let full = buf.bounds();
     buf.clear(theme.canvas_bg);
@@ -611,13 +623,13 @@ pub fn render_viewer_frame(
     let use_multi = opts.multi_view && terminals.len() > 1;
 
     if use_multi {
-        let total_pages = terminals.len().div_ceil(MAX_TILES_PER_PAGE).max(1);
+        let total_pages = terminals.len().div_ceil(max_tiles).max(1);
         let page = opts.tile_page.min(total_pages - 1);
-        let start = page * MAX_TILES_PER_PAGE;
-        let end = (start + MAX_TILES_PER_PAGE).min(terminals.len());
+        let start = page * max_tiles;
+        let end = (start + max_tiles).min(terminals.len());
         let page_terms = &terminals[start..end];
 
-        let (grid_cols, grid_rows) = compute_tile_grid(page_terms.len());
+        let (grid_cols, grid_rows) = compute_tile_grid_for(page_terms.len());
         let pad = 6;
         let inner = viewport_rect.inset(pad);
         let tile_w = ((inner.w - pad * (grid_cols - 1)) / grid_cols).max(1);
@@ -646,7 +658,8 @@ pub fn render_viewer_frame(
     hit
 }
 
-fn compute_tile_grid(count: usize) -> (i32, i32) {
+/// Compute tile `(cols, rows)` layout for any visible terminal count (1..=256+).
+pub fn compute_tile_grid_for(count: usize) -> (i32, i32) {
     match count {
         0 | 1 => (1, 1),
         2 => (2, 1),
@@ -654,8 +667,49 @@ fn compute_tile_grid(count: usize) -> (i32, i32) {
         5..=6 => (3, 2),
         7..=9 => (3, 3),
         10..=12 => (4, 3),
-        _ => (4, 4),
+        13..=16 => (4, 4),
+        n => {
+            let cols = (n as f64).sqrt().ceil() as i32;
+            let rows = (n as i32 + cols - 1) / cols;
+            (cols.max(1), rows.max(1))
+        }
     }
+}
+
+/// Render only tiled terminal grids directly into `buf` (no toolbar/inspector chrome) for
+/// pure multi-grid rendering benchmarks and visual parity tests.
+pub fn render_tiled_grids_only(
+    terminals: &[&TerminalBuffer],
+    focused: Option<TerminalRef>,
+    opts: &RenderOptions,
+    theme: &Theme,
+    buf: &mut PixelBuffer,
+) -> Vec<TileHit> {
+    let full = buf.bounds();
+    buf.clear(theme.canvas_bg);
+    if terminals.is_empty() {
+        return Vec::new();
+    }
+    let (grid_cols, grid_rows) = compute_tile_grid_for(terminals.len());
+    let pad = if terminals.len() <= 16 { 6 } else { 2 };
+    let inner = full.inset(pad);
+    let tile_w = ((inner.w - pad * (grid_cols - 1)) / grid_cols).max(1);
+    let tile_h = ((inner.h - pad * (grid_rows - 1)) / grid_rows).max(1);
+
+    let mut hits = Vec::with_capacity(terminals.len());
+    for (i, term) in terminals.iter().enumerate() {
+        let tc = (i as i32) % grid_cols;
+        let tr = (i as i32) / grid_cols;
+        let tx = inner.x + tc * (tile_w + pad);
+        let ty = inner.y + tr * (tile_h + pad);
+        let tile_rect = Rect::new(tx, ty, tile_w, tile_h).intersect(full);
+        let is_focused = Some(term.terminal_ref) == focused;
+        if let Some(tile_hit) = render_terminal_tile(term, tile_rect, opts, theme, is_focused, buf)
+        {
+            hits.push(tile_hit);
+        }
+    }
+    hits
 }
 
 fn render_terminal_tile(
@@ -771,12 +825,38 @@ fn render_terminal_tile(
     })
 }
 
-fn render_toolbar(
+pub(crate) trait HudTarget {
+    fn fill_rect_clipped(&mut self, rect: Rect, color: Rgb, clip: Rect);
+    fn stroke_rect_clipped(&mut self, rect: Rect, color: Rgb, clip: Rect);
+    fn draw_hline_clipped(&mut self, x: i32, y: i32, len: i32, color: Rgb, clip: Rect);
+    fn draw_vline_clipped(&mut self, x: i32, y: i32, len: i32, color: Rgb, clip: Rect);
+    fn draw_ui_text(&mut self, x: i32, y: i32, text: &str, fg: Rgb, clip: Rect);
+}
+
+impl HudTarget for PixelBuffer {
+    fn fill_rect_clipped(&mut self, rect: Rect, color: Rgb, clip: Rect) {
+        PixelBuffer::fill_rect_clipped(self, rect, color, clip);
+    }
+    fn stroke_rect_clipped(&mut self, rect: Rect, color: Rgb, clip: Rect) {
+        PixelBuffer::stroke_rect_clipped(self, rect, color, clip);
+    }
+    fn draw_hline_clipped(&mut self, x: i32, y: i32, len: i32, color: Rgb, clip: Rect) {
+        PixelBuffer::draw_hline_clipped(self, x, y, len, color, clip);
+    }
+    fn draw_vline_clipped(&mut self, x: i32, y: i32, len: i32, color: Rgb, clip: Rect) {
+        PixelBuffer::draw_vline_clipped(self, x, y, len, color, clip);
+    }
+    fn draw_ui_text(&mut self, x: i32, y: i32, text: &str, fg: Rgb, clip: Rect) {
+        draw_ui_text(self, x, y, text, fg, clip);
+    }
+}
+
+pub(crate) fn render_toolbar<T: HudTarget>(
     state: &ViewerState,
     opts: &RenderOptions,
     theme: &Theme,
     rect: Rect,
-    buf: &mut PixelBuffer,
+    buf: &mut T,
     hit: &mut LayoutHitMap,
 ) {
     buf.fill_rect_clipped(rect, theme.hud_bg, rect);
@@ -799,8 +879,7 @@ fn render_toolbar(
     let badge_w = (mode_label.len() as i32) * CELL_W + 12;
     let badge_rect = Rect::new(rect.x + 6, rect.y + 4, badge_w, rect.h - 8);
     buf.fill_rect_clipped(badge_rect, mode_bg, rect);
-    draw_ui_text(
-        buf,
+    buf.draw_ui_text(
         badge_rect.x + 6,
         badge_rect.y + 3,
         mode_label,
@@ -872,7 +951,7 @@ fn render_toolbar(
         };
         buf.fill_rect_clipped(brect, fill, rect);
         buf.stroke_rect_clipped(brect, theme.hud_border, rect);
-        draw_ui_text(buf, brect.x + 5, brect.y + 3, label, theme.hud_fg, brect);
+        buf.draw_ui_text(brect.x + 5, brect.y + 3, label, theme.hud_fg, brect);
         hit.buttons.push((brect, action));
         right_x = bx - 4;
     }
@@ -883,8 +962,7 @@ fn render_toolbar(
         (right_x - (badge_rect.right() + 12)).max(0),
         rect.h,
     );
-    draw_ui_text(
-        buf,
+    buf.draw_ui_text(
         status_clip.x,
         rect.y + 7,
         &status_text,
@@ -893,12 +971,12 @@ fn render_toolbar(
     );
 }
 
-fn render_inspector_panel(
+pub(crate) fn render_inspector_panel<T: HudTarget>(
     state: &ViewerState,
     opts: &RenderOptions,
     theme: &Theme,
     rect: Rect,
-    buf: &mut PixelBuffer,
+    buf: &mut T,
 ) {
     buf.fill_rect_clipped(rect, theme.hud_panel_bg, rect);
     buf.draw_vline_clipped(rect.x, rect.y, rect.h, theme.hud_border, rect);
@@ -1216,8 +1294,7 @@ fn render_inspector_panel(
     if rect.h >= 60 {
         let hint_y = rect.bottom() - 20;
         buf.draw_hline_clipped(rect.x + 1, hint_y - 4, rect.w - 1, theme.hud_border, rect);
-        draw_ui_text(
-            buf,
+        buf.draw_ui_text(
             x,
             hint_y,
             "Spc:Play </>:Step D W S M Tab P:PNG",
@@ -1227,22 +1304,22 @@ fn render_inspector_panel(
     }
 }
 
-fn draw_section_header(
-    buf: &mut PixelBuffer,
+fn draw_section_header<T: HudTarget>(
+    buf: &mut T,
     x: i32,
     y: &mut i32,
     title: &str,
     theme: &Theme,
     clip: Rect,
 ) {
-    draw_ui_text(buf, x, *y, title, theme.hud_accent, clip);
+    buf.draw_ui_text(x, *y, title, theme.hud_accent, clip);
     *y += 16;
     buf.draw_hline_clipped(x, *y, clip.right() - x - 4, theme.hud_border, clip);
     *y += 4;
 }
 
-fn draw_kv(
-    buf: &mut PixelBuffer,
+fn draw_kv<T: HudTarget>(
+    buf: &mut T,
     x: i32,
     y: &mut i32,
     line_h: i32,
@@ -1253,13 +1330,13 @@ fn draw_kv(
     if *y + 16 > clip.bottom() {
         return;
     }
-    draw_ui_text(buf, x, *y, text, color, clip);
+    buf.draw_ui_text(x, *y, text, color, clip);
     *y += line_h;
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_color_line(
-    buf: &mut PixelBuffer,
+fn draw_color_line<T: HudTarget>(
+    buf: &mut T,
     x: i32,
     y: &mut i32,
     line_h: i32,
@@ -1286,7 +1363,7 @@ fn draw_color_line(
         ),
         Color::Rgb(r, g, b) => format!("{label}: Rgb({r},{g},{b})"),
     };
-    draw_ui_text(buf, x + 18, *y, &desc, theme.hud_fg, clip);
+    buf.draw_ui_text(x + 18, *y, &desc, theme.hud_fg, clip);
     *y += line_h;
 }
 

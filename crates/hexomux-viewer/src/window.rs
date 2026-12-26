@@ -12,10 +12,13 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::canvas::PixelBuffer;
+#[cfg(feature = "gpu")]
+use crate::gpu::{GpuBackendConfig, GpuRenderer};
 use crate::live::LiveClient;
 use crate::palette::Theme;
 use crate::renderer::{
-    render_viewer_frame, LayoutHitMap, RenderOptions, ToolbarAction, MAX_TILES_PER_PAGE,
+    render_viewer_frame_with_max_tiles, LayoutHitMap, RenderOptions, ToolbarAction,
+    MAX_TILES_PER_PAGE,
 };
 use crate::state::ViewerState;
 
@@ -28,6 +31,12 @@ pub struct WindowConfig {
     pub replay_fps: u16,
     pub options: RenderOptions,
     pub screenshot_dir: PathBuf,
+    /// Use the optional `wgpu` GPU rendering backend (requires Cargo feature `gpu`).
+    pub use_gpu: bool,
+    /// Enable dirty-row batching when `use_gpu` is enabled (default: `true`).
+    pub gpu_dirty_batching: bool,
+    /// Maximum simultaneous tiles per page in multi-terminal view (default: 16).
+    pub max_tiles_per_page: usize,
 }
 
 impl Default for WindowConfig {
@@ -39,6 +48,9 @@ impl Default for WindowConfig {
             replay_fps: 4,
             options: RenderOptions::default(),
             screenshot_dir: PathBuf::from("."),
+            use_gpu: false,
+            gpu_dirty_batching: true,
+            max_tiles_per_page: MAX_TILES_PER_PAGE,
         }
     }
 }
@@ -56,6 +68,13 @@ pub fn run_desktop_viewer(
         .map_err(|e| format!("run event loop: {e}"))
 }
 
+#[cfg(feature = "gpu")]
+struct GpuPresenter {
+    renderer: GpuRenderer,
+    surface: wgpu::Surface<'static>,
+    surface_cfg: wgpu::SurfaceConfiguration,
+}
+
 struct ViewerApp {
     state: ViewerState,
     live: Option<LiveClient>,
@@ -65,6 +84,8 @@ struct ViewerApp {
     window: Option<Arc<Window>>,
     _context: Option<softbuffer::Context<Arc<Window>>>,
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
+    #[cfg(feature = "gpu")]
+    gpu: Option<GpuPresenter>,
     framebuffer: PixelBuffer,
     hit_map: LayoutHitMap,
     modifiers: ModifiersState,
@@ -93,6 +114,8 @@ impl ViewerApp {
             window: None,
             _context: None,
             surface: None,
+            #[cfg(feature = "gpu")]
+            gpu: None,
             framebuffer: fb,
             hit_map: LayoutHitMap::default(),
             modifiers: ModifiersState::empty(),
@@ -157,6 +180,23 @@ impl ViewerApp {
             "hexomux-viewer-shot-{}.png",
             self.screenshot_counter
         ));
+        #[cfg(feature = "gpu")]
+        if let Some(ref gpu) = self.gpu {
+            match gpu
+                .renderer
+                .readback_to_pixel_buffer()
+                .and_then(|pb| pb.save_png(&path))
+            {
+                Ok(()) => {
+                    self.state.status_notice = Some(format!("Saved GPU {}", path.display()));
+                }
+                Err(err) => {
+                    self.state.status_notice = Some(format!("GPU PNG error: {err}"));
+                }
+            }
+            self.dirty_render = true;
+            return;
+        }
         match self.framebuffer.save_png(&path) {
             Ok(()) => {
                 self.state.status_notice = Some(format!("Saved {}", path.display()));
@@ -292,6 +332,42 @@ impl ViewerApp {
                         Some("Live INPUT mode (Esc to return to inspector)".into());
                     self.dirty_render = true;
                 }
+                "r" | "R" if self.live.is_some() => {
+                    if let Some(ref mut live) = self.live {
+                        match live.reconnect(&mut self.state) {
+                            Ok(()) => {
+                                self.state.status_notice =
+                                    Some("Reconnected live UDS session".into());
+                            }
+                            Err(err) => {
+                                self.state.status_notice = Some(format!("Reconnect failed: {err}"));
+                            }
+                        }
+                        self.dirty_render = true;
+                    }
+                }
+                "f" | "F" if self.live.is_some() => {
+                    if let (Some(ref live), Some(buf)) = (&self.live, self.state.focused_buffer()) {
+                        let (new_cols, new_rows) = if buf.live.cols == 80 && buf.live.rows == 24 {
+                            (100, 30)
+                        } else {
+                            (80, 24)
+                        };
+                        let _ = live.send_resize(buf.terminal_ref, new_cols, new_rows);
+                        self.state.status_notice =
+                            Some(format!("Requested live RESIZE -> {new_cols}x{new_rows}"));
+                        self.dirty_render = true;
+                    }
+                }
+                #[cfg(feature = "gpu")]
+                "g" | "G" if self.gpu.is_some() => {
+                    if let Some(ref mut gpu) = self.gpu {
+                        gpu.renderer.simulate_context_loss();
+                        self.state.status_notice =
+                            Some("Simulated GPU context loss — recovering...".into());
+                        self.dirty_render = true;
+                    }
+                }
                 _ => {}
             },
             _ => {}
@@ -383,10 +459,63 @@ impl ViewerApp {
         if size.width == 0 || size.height == 0 {
             return;
         }
+
+        #[cfg(feature = "gpu")]
+        if let Some(ref mut gpu) = self.gpu {
+            if gpu.renderer.is_context_lost() {
+                if let Ok((fresh_renderer, fresh_surface, fresh_cfg)) = GpuRenderer::new_for_window(
+                    GpuBackendConfig {
+                        width: size.width,
+                        height: size.height,
+                        dirty_batching: self.config.gpu_dirty_batching,
+                        ..GpuBackendConfig::default()
+                    },
+                    Arc::clone(window),
+                ) {
+                    gpu.renderer = fresh_renderer;
+                    gpu.surface = fresh_surface;
+                    gpu.surface_cfg = fresh_cfg;
+                    self.state.status_notice = Some("GPU context recovered".into());
+                }
+            }
+            if gpu.surface_cfg.width != size.width || gpu.surface_cfg.height != size.height {
+                gpu.surface_cfg.width = size.width;
+                gpu.surface_cfg.height = size.height;
+                gpu.renderer.resize(size.width, size.height);
+                let _ = gpu.renderer.configure_surface(&gpu.surface, &gpu.surface_cfg);
+            }
+            if let Ok((hit, _stats)) = gpu.renderer.render_viewer_frame(
+                &self.state,
+                &self.opts,
+                &self.theme,
+                self.config.max_tiles_per_page,
+            ) {
+                self.hit_map = hit;
+                match gpu
+                    .renderer
+                    .present_to_surface(&gpu.surface, gpu.surface_cfg.format)
+                {
+                    Ok(()) => {}
+                    Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                        let _ = gpu.renderer.configure_surface(&gpu.surface, &gpu.surface_cfg);
+                        gpu.renderer.invalidate();
+                    }
+                    Err(_) => {}
+                }
+            }
+            self.dirty_render = false;
+            return;
+        }
+
         self.framebuffer
             .resize(size.width, size.height, self.theme.canvas_bg);
-        self.hit_map =
-            render_viewer_frame(&self.state, &self.opts, &self.theme, &mut self.framebuffer);
+        self.hit_map = render_viewer_frame_with_max_tiles(
+            &self.state,
+            &self.opts,
+            &self.theme,
+            self.config.max_tiles_per_page,
+            &mut self.framebuffer,
+        );
 
         if let Some(ref mut surface) = self.surface {
             if let (Some(w), Some(h)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
@@ -418,11 +547,52 @@ impl ApplicationHandler for ViewerApp {
             return;
         };
         let win = Arc::new(win);
-        if let Ok(ctx) = softbuffer::Context::new(Arc::clone(&win)) {
-            if let Ok(surface) = softbuffer::Surface::new(&ctx, Arc::clone(&win)) {
-                self.surface = Some(surface);
+
+        #[cfg(feature = "gpu")]
+        if self.config.use_gpu {
+            let gpu_cfg = GpuBackendConfig {
+                width: self.config.width.max(1),
+                height: self.config.height.max(1),
+                dirty_batching: self.config.gpu_dirty_batching,
+                ..GpuBackendConfig::default()
+            };
+            match GpuRenderer::new_for_window(gpu_cfg, Arc::clone(&win)) {
+                Ok((renderer, surface, surface_cfg)) => {
+                    self.state.status_notice = Some(format!(
+                        "GPU: {} ({})",
+                        renderer.adapter_info().name,
+                        renderer.adapter_info().backend
+                    ));
+                    self.gpu = Some(GpuPresenter {
+                        renderer,
+                        surface,
+                        surface_cfg,
+                    });
+                }
+                Err(err) => {
+                    self.state.status_notice =
+                        Some(format!("GPU init failed ({err}); using SW fallback"));
+                }
             }
-            self._context = Some(ctx);
+        }
+
+        let need_softbuffer = {
+            #[cfg(feature = "gpu")]
+            {
+                self.gpu.is_none()
+            }
+            #[cfg(not(feature = "gpu"))]
+            {
+                true
+            }
+        };
+        if need_softbuffer {
+            if let Ok(ctx) = softbuffer::Context::new(Arc::clone(&win)) {
+                if let Ok(surface) = softbuffer::Surface::new(&ctx, Arc::clone(&win)) {
+                    self.surface = Some(surface);
+                }
+                self._context = Some(ctx);
+            }
         }
         win.request_redraw();
         self.window = Some(win);
