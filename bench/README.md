@@ -4,9 +4,9 @@ Standalone, reproducible, zero-HexoKit-dependency benchmark harness for comparin
 
 - **Baseline A (`tmux-attach`):** `tmux 3.8a-hk8` (commit `798e2488`) — classic 1 PTY + 1 `tmux attach-session` client per live terminal.
 - **Baseline B (`stream-mux`):** `tmux 3.8a-hk7` (commit `8f08bb29`) — binary multiplexed `tmux stream-mux` over a single stdin/stdout pipe.
-- **Target C (`hexomux`, HM4):** Standalone Rust HexoMux server over Wire Protocol v1 (`HMXP`) Unix domain sockets.
+- **Candidate C (`hexomux`, HM4):** Standalone Rust `hexomuxd` over Wire Protocol v1 (`HMXP`) Unix domain sockets (zero helper processes, zero extra viewer PTYs, direct grid decoding).
 
-Full empirical baseline tables and frozen HM4 qualification budgets live in [`baselines/SUMMARY.md`](baselines/SUMMARY.md) and [`baselines/budgets.json`](baselines/budgets.json).
+Full frozen Before baselines live in [`baselines/SUMMARY.md`](baselines/SUMMARY.md) and [`baselines/budgets.json`](baselines/budgets.json). Full alternating-order A / B / C qualification results (120 cells across `N = 1, 16, 64, 100, 256`) live in [`results/SUMMARY.md`](results/SUMMARY.md) and `results/raw/`.
 
 ## Design & Guarantees
 
@@ -74,6 +74,24 @@ python3 bench/summarize.py --write-summary bench/baselines/SUMMARY.md
 python3 bench/summarize.py --check-budgets --backend hexomux
 ```
 
-## Plugging in `hexomux` in HM4
+## Running `hexomux` (Candidate C)
 
-Implement a `HexoMuxBackend(MuxBackend)` subclass in `bench/harness/backends.py` that connects to the standalone HexoMux server over Protocol v1 (`HMXP`) UDS, maps `GRID_SNAPSHOT` / `GRID_UPDATE` cells directly into `self.screens[tid]` (zero VT re-decoding needed on the client!), registers `--backend hexomux` in `make_backend()`, runs the exact same shards at `N=1, 16, 64, 100, 256`, and passes `python3 bench/summarize.py --check-budgets --backend hexomux`.
+Build both release binaries:
+
+```bash
+cargo build --release -p hexomux-bench-workload -p hexomux-daemon --bin hexomuxd
+```
+
+Run a shard against `hexomuxd` over Protocol v1 (`HMXP`) UDS:
+
+```bash
+python3 bench/run_bench.py --backend hexomux --scale 256 --shard steady --duration-secs 6.0 --wall-timeout-secs 360 --output bench/results/raw/hexomux-n256-steady.json
+python3 bench/run_bench.py --backend hexomux --scale 256 --shard stress --duration-secs 6.0 --wall-timeout-secs 360 --output bench/results/raw/hexomux-n256-stress.json
+```
+
+Regenerate the A / B / C summary report and evaluate frozen HM4 budgets:
+
+```bash
+python3 bench/summarize.py --raw-dir bench/results/raw --hardware bench/results/hardware.json --write-summary bench/results/SUMMARY.md
+python3 bench/summarize.py --raw-dir bench/results/raw --check-budgets --backend hexomux
+```

@@ -18,6 +18,7 @@ import selectors
 import shlex
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import tempfile
@@ -25,8 +26,37 @@ import termios
 import time
 import uuid
 from abc import ABC, abstractmethod
+from collections import deque
 from dataclasses import dataclass
 
+from .hexomux_wire import (
+    OP_ERROR,
+    OP_GRID_SNAPSHOT,
+    OP_GRID_UPDATE,
+    OP_OK,
+    OP_SUBSCRIBE_RESPONSE,
+    OP_TERMINAL_CREATE_RESPONSE,
+    OP_TERMINAL_RESPAWN_RESPONSE,
+    OP_WELCOME,
+    PRIO_HIGH,
+    PRIO_NORMAL,
+    PRIO_PAUSED,
+    SUB_FLAG_REQUEST_INITIAL_SNAPSHOT,
+    FrameStreamDecoder,
+    decode_error,
+    decode_grid_snapshot_into,
+    decode_grid_update_into,
+    decode_terminal_info_ref,
+    encode_hello,
+    encode_input_raw,
+    encode_resize,
+    encode_resync,
+    encode_set_priority,
+    encode_subscribe,
+    encode_terminal_create,
+    encode_terminal_respawn,
+    encode_terminal_signal,
+)
 from .vt100 import VT100Screen
 
 # stream-mux binary framing constants (Frozen Contract A, commit 8f08bb29)
@@ -137,6 +167,10 @@ class MuxBackend(ABC):
 
     def mark_measurement_start(self) -> None:
         self.rx_bytes_since_mark = 0
+
+    def queue_peaks(self) -> dict[str, object] | None:
+        """Optional backend-specific scheduler/staging queue peak metrics."""
+        return None
 
     @abstractmethod
     def start(self, terminals: list[TerminalSpec], focused_tid: int = 0) -> None:
@@ -878,3 +912,506 @@ class TmuxStreamMuxBackend(_TmuxBaseBackend):
         report = self._cleanup_tmux_server()
         report["helpers_alive_after_cleanup"] = helpers_alive
         return report
+
+
+class HexoMuxBackend(MuxBackend):
+    """Candidate C: standalone Rust `hexomuxd` over Wire Protocol v1 (`HMXP`) Unix socket.
+
+    Uses zero helper processes, zero extra viewer PTYs, and decodes `GRID_SNAPSHOT` /
+    `GRID_UPDATE` directly into `self.screens[tid]` with zero VT100 re-parsing.
+    """
+
+    name = "hexomux"
+
+    def __init__(self, binary_path: str) -> None:
+        super().__init__(binary_path)
+        self._sock_path = os.path.join(self.socket_dir, "hexomux.sock")
+        self._metrics_path = os.path.join(self.socket_dir, "metrics.json")
+        self._daemon: subprocess.Popen[bytes] | None = None
+        self._sock: socket.socket | None = None
+        self._selector = selectors.DefaultSelector()
+        self._decoder = FrameStreamDecoder()
+        self._tx_buf = bytearray()
+        self._next_req_id: int = 1
+
+        # Map benchmark term_id (0..N-1) <-> server (terminal_id, incarnation)
+        self._bench_to_srv: dict[int, int] = {}
+        self._srv_to_bench: dict[int, int] = {}
+        self._srv_inc: dict[int, int] = {}
+        self._last_seq: dict[int, int] = {}
+        self._awaited_rids: set[int] = set()
+        self._replies: dict[int, tuple[int, bytes]] = {}
+        self._welcome_ok: bool = False
+        self._cached_metrics: dict[str, object] | None = None
+        self._pending_msgs: list[tuple[int, int, bytes]] = []
+        self._bg_queue: deque[tuple[int, bytes]] = deque()
+
+    def _alloc_req_id(self) -> int:
+        rid = self._next_req_id
+        self._next_req_id += 1
+        return rid
+
+    def _queue_tx(self, data: bytes) -> None:
+        self._tx_buf.extend(data)
+
+    def _flush_tx(self, block_until_empty: bool = False) -> None:
+        if self._sock is None or not self._tx_buf:
+            return
+        deadline = time.monotonic() + (5.0 if block_until_empty else 0.05)
+        while self._tx_buf:
+            try:
+                sent = self._sock.send(self._tx_buf[:65536])
+                if sent > 0:
+                    del self._tx_buf[:sent]
+            except BlockingIOError:
+                if not block_until_empty or time.monotonic() > deadline:
+                    break
+                # Drain incoming socket bytes while waiting for TX buffer space.
+                self._read_and_dispatch_nonblocking()
+                time.sleep(0.0005)
+            except OSError:
+                self._tx_buf.clear()
+                break
+
+    def _read_nonblocking(self, max_bytes: int = 65536) -> int:
+        if self._sock is None:
+            return 0
+        got = 0
+        while got < max_bytes:
+            try:
+                chunk = self._sock.recv(min(65536, max_bytes - got))
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+            if not chunk:
+                break
+            n = len(chunk)
+            got += n
+            self.rx_bytes_total += n
+            self.rx_bytes_since_mark += n
+            self._pending_msgs.extend(self._decoder.feed(chunk))
+        return got
+
+    def _apply_snapshot_target(
+        self, srv_tid: int, inc: int, cols: int, rows: int
+    ) -> list[bytearray] | None:
+        bench_tid = self._srv_to_bench.get(srv_tid)
+        if bench_tid is None:
+            return None
+        scr = self.screens.get(bench_tid)
+        if scr is None:
+            scr = VT100Screen(cols=cols, rows=rows)
+            self.screens[bench_tid] = scr
+        elif scr.cols != cols or scr.rows != rows:
+            scr.resize(cols, rows)
+        return scr.lines
+
+    def _apply_update_target(
+        self, srv_tid: int, inc: int, cols: int, rows: int, base_seq: int
+    ) -> list[bytearray] | None:
+        bench_tid = self._srv_to_bench.get(srv_tid)
+        if bench_tid is None:
+            return None
+        if self._srv_inc.get(srv_tid) != inc:
+            return None
+        local_seq = self._last_seq.get(srv_tid, 0)
+        if base_seq != local_seq:
+            # Protocol v1 resync rule: request atomic snapshot on sequence mismatch.
+            rid = self._alloc_req_id()
+            self._queue_tx(encode_resync(rid, srv_tid, inc, local_seq))
+            return None
+        scr = self.screens.get(bench_tid)
+        if scr is None or scr.cols != cols or scr.rows != rows:
+            rid = self._alloc_req_id()
+            self._queue_tx(encode_resync(rid, srv_tid, inc, local_seq))
+            return None
+        return scr.lines
+
+    def _dispatch_messages(self) -> set[int]:
+        updated: set[int] = set()
+        if not self._pending_msgs and not self._bg_queue:
+            return updated
+
+        focused_srv_tid = self._bench_to_srv.get(self.focused_tid, -1)
+        focused_grid: list[tuple[int, bytes]] = []
+
+        if self._pending_msgs:
+            msgs = self._pending_msgs
+            self._pending_msgs = []
+            bg_append = self._bg_queue.append
+            awaited = self._awaited_rids
+            for opcode, req_id, payload in msgs:
+                if opcode == OP_GRID_SNAPSHOT or opcode == OP_GRID_UPDATE:
+                    srv_tid = struct.unpack_from("<Q", payload, 0)[0]
+                    if srv_tid == focused_srv_tid:
+                        focused_grid.append((opcode, payload))
+                    else:
+                        bg_append((opcode, payload))
+                elif opcode == OP_WELCOME:
+                    self._welcome_ok = True
+                    if req_id in awaited:
+                        self._replies[req_id] = (opcode, payload)
+                elif req_id in awaited:
+                    self._replies[req_id] = (opcode, payload)
+
+        for opcode, payload in focused_grid:
+            if opcode == OP_GRID_SNAPSHOT:
+                srv_tid, inc, fseq, _c, _r = decode_grid_snapshot_into(
+                    payload, self._apply_snapshot_target
+                )
+                self._srv_inc[srv_tid] = inc
+                self._last_seq[srv_tid] = fseq
+                updated.add(self.focused_tid)
+            else:
+                srv_tid, inc, bseq, fseq, _c, _r = decode_grid_update_into(
+                    payload, self._apply_update_target
+                )
+                if self._srv_inc.get(srv_tid) == inc and bseq == self._last_seq.get(srv_tid, 0):
+                    self._last_seq[srv_tid] = fseq
+                    updated.add(self.focused_tid)
+
+        # If a focused frame just landed, return immediately so focused echo RTT is measured
+        # without waiting behind queued background frames.
+        if focused_grid and self._bg_queue:
+            self._flush_tx(block_until_empty=False)
+            return updated
+
+        # Process up to 16 background frames per tick (O(1) deque popleft, zero re-scanning).
+        bg_q = self._bg_queue
+        bg_pop = bg_q.popleft
+        for _ in range(min(16, len(bg_q))):
+            opcode, payload = bg_pop()
+            if opcode == OP_GRID_SNAPSHOT:
+                srv_tid, inc, fseq, _c, _r = decode_grid_snapshot_into(
+                    payload, self._apply_snapshot_target
+                )
+                self._srv_inc[srv_tid] = inc
+                self._last_seq[srv_tid] = fseq
+                btid = self._srv_to_bench.get(srv_tid)
+                if btid is not None:
+                    updated.add(btid)
+            else:
+                srv_tid, inc, bseq, fseq, _c, _r = decode_grid_update_into(
+                    payload, self._apply_update_target
+                )
+                if self._srv_inc.get(srv_tid) == inc and bseq == self._last_seq.get(srv_tid, 0):
+                    self._last_seq[srv_tid] = fseq
+                    btid = self._srv_to_bench.get(srv_tid)
+                    if btid is not None:
+                        updated.add(btid)
+
+        self._flush_tx(block_until_empty=False)
+        return updated
+
+    def _read_and_dispatch_nonblocking(self) -> set[int]:
+        if self._read_nonblocking() > 0 or self._pending_msgs or self._bg_queue:
+            return self._dispatch_messages()
+        return set()
+
+    def _wait_replies(self, req_ids: set[int], timeout_secs: float = 15.0) -> dict[int, tuple[int, bytes]]:
+        deadline = time.monotonic() + timeout_secs
+        results: dict[int, tuple[int, bytes]] = {}
+        self._awaited_rids.update(req_ids)
+        try:
+            while req_ids:
+                for rid in list(req_ids):
+                    if rid in self._replies:
+                        results[rid] = self._replies.pop(rid)
+                        self._awaited_rids.discard(rid)
+                        req_ids.remove(rid)
+                if not req_ids:
+                    break
+                if time.monotonic() > deadline:
+                    raise RuntimeError(f"hexomux timed out waiting for {len(req_ids)} replies")
+                self.poll_io(0.01)
+            return results
+        finally:
+            self._awaited_rids.difference_update(req_ids)
+
+    def start(self, terminals: list[TerminalSpec], focused_tid: int = 0) -> None:
+        self.focused_tid = focused_tid
+        self._pending_msgs = []
+
+        # Spawn standalone hexomuxd with zero HexoKit dependency and private UDS socket.
+        self._daemon = subprocess.Popen(
+            [
+                self.binary_path,
+                "--socket",
+                self._sock_path,
+                "--no-manifest",
+                "--metrics-path",
+                self._metrics_path,
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=self.env,
+            start_new_session=True,
+            close_fds=True,
+        )
+        self.server_pid = self._daemon.pid
+
+        # Wait for socket to become ready.
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if self._daemon.poll() is not None:
+                err = self._daemon.stderr.read().decode("utf-8", errors="replace") if self._daemon.stderr else ""
+                raise RuntimeError(f"hexomuxd exited prematurely (rc={self._daemon.returncode}): {err}")
+            if os.path.exists(self._sock_path):
+                try:
+                    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    s.connect(self._sock_path)
+                    s.setblocking(False)
+                    self._sock = s
+                    break
+                except OSError:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+            time.sleep(0.01)
+
+        if self._sock is None:
+            raise RuntimeError(f"timed out waiting for hexomuxd socket at {self._sock_path}")
+
+        self._selector.register(self._sock.fileno(), selectors.EVENT_READ, "uds")
+
+        # 1. HELLO / WELCOME handshake
+        hello_rid = self._alloc_req_id()
+        self._queue_tx(encode_hello(hello_rid))
+        self._flush_tx(block_until_empty=True)
+        replies = self._wait_replies({hello_rid}, timeout_secs=5.0)
+        op, _payload = replies[hello_rid]
+        if op != OP_WELCOME:
+            raise RuntimeError(f"hexomux handshake failed: op=0x{op:04x}")
+
+        # 2. Create all N terminals in pipelined batches of 32
+        batch_size = 32
+        for start_idx in range(0, len(terminals), batch_size):
+            batch = terminals[start_idx : start_idx + batch_size]
+            req_to_spec: dict[int, TerminalSpec] = {}
+            for spec in batch:
+                rid = self._alloc_req_id()
+                req_to_spec[rid] = spec
+                self._queue_tx(
+                    encode_terminal_create(rid, spec.cols, spec.rows, spec.command)
+                )
+            self._flush_tx(block_until_empty=True)
+            rep = self._wait_replies(set(req_to_spec.keys()), timeout_secs=20.0)
+            for rid, spec in req_to_spec.items():
+                rop, rpay = rep[rid]
+                if rop != OP_TERMINAL_CREATE_RESPONSE:
+                    code, msg = decode_error(rpay) if rop == OP_ERROR else (rop, "")
+                    raise RuntimeError(f"TERMINAL_CREATE failed for tid={spec.term_id}: {code} {msg}")
+                srv_tid, inc, cols, rows = decode_terminal_info_ref(rpay)
+                self._bench_to_srv[spec.term_id] = srv_tid
+                self._srv_to_bench[srv_tid] = spec.term_id
+                self._srv_inc[srv_tid] = inc
+                self._last_seq[srv_tid] = 0
+                self.screens[spec.term_id] = VT100Screen(cols=cols, rows=rows)
+
+        # 3. Subscribe to all N terminals (High for focused, Normal for background)
+        for start_idx in range(0, len(terminals), batch_size):
+            batch = terminals[start_idx : start_idx + batch_size]
+            sub_rids: set[int] = set()
+            for spec in batch:
+                srv_tid = self._bench_to_srv[spec.term_id]
+                inc = self._srv_inc[srv_tid]
+                prio = PRIO_HIGH if spec.term_id == focused_tid else PRIO_NORMAL
+                rid = self._alloc_req_id()
+                sub_rids.add(rid)
+                self._queue_tx(
+                    encode_subscribe(
+                        rid,
+                        srv_tid,
+                        inc,
+                        prio,
+                        0,
+                        SUB_FLAG_REQUEST_INITIAL_SNAPSHOT,
+                    )
+                )
+            self._flush_tx(block_until_empty=True)
+            rep = self._wait_replies(sub_rids, timeout_secs=15.0)
+            for rid, (rop, rpay) in rep.items():
+                if rop != OP_SUBSCRIBE_RESPONSE:
+                    code, msg = decode_error(rpay) if rop == OP_ERROR else (rop, "")
+                    raise RuntimeError(f"SUBSCRIBE failed: {code} {msg}")
+
+        # 4. Wait until initial snapshots have landed for all N terminals
+        snap_deadline = time.monotonic() + 10.0
+        while time.monotonic() < snap_deadline:
+            self.poll_io(0.01)
+            if all(self._last_seq.get(self._bench_to_srv[s.term_id], 0) >= 1 for s in terminals):
+                break
+
+    def helper_pids(self) -> list[int]:
+        # Standalone hexomuxd has zero helper processes and zero viewer PTYs.
+        return []
+
+    def send_input(self, term_id: int, data: bytes) -> None:
+        srv_tid = self._bench_to_srv.get(term_id)
+        if srv_tid is None:
+            return
+        inc = self._srv_inc[srv_tid]
+        if term_id == self.focused_tid:
+            rid = self._alloc_req_id()
+            self._queue_tx(encode_input_raw(rid, srv_tid, inc, data))
+            self._flush_tx(block_until_empty=True)
+        else:
+            # Respect Protocol v1 interactive-owner rule for non-focused inputs (e.g. resize trigger).
+            r1 = self._alloc_req_id()
+            r2 = self._alloc_req_id()
+            r3 = self._alloc_req_id()
+            self._queue_tx(encode_set_priority(r1, srv_tid, PRIO_HIGH, 0))
+            self._queue_tx(encode_input_raw(r2, srv_tid, inc, data))
+            self._queue_tx(encode_set_priority(r3, srv_tid, PRIO_NORMAL, 0))
+            self._flush_tx(block_until_empty=True)
+
+    def resize_terminal(self, term_id: int, cols: int, rows: int) -> None:
+        srv_tid = self._bench_to_srv.get(term_id)
+        if srv_tid is None:
+            return
+        inc = self._srv_inc[srv_tid]
+        self.screens[term_id].resize(cols, rows)
+        if term_id == self.focused_tid:
+            rid = self._alloc_req_id()
+            self._queue_tx(encode_resize(rid, srv_tid, inc, cols, rows))
+            self._flush_tx(block_until_empty=True)
+        else:
+            # Protocol v1 enforces owner-only resize: temporarily acquire ownership, resize, restore Normal.
+            r1 = self._alloc_req_id()
+            r2 = self._alloc_req_id()
+            r3 = self._alloc_req_id()
+            self._queue_tx(encode_set_priority(r1, srv_tid, PRIO_HIGH, 0))
+            self._queue_tx(encode_resize(r2, srv_tid, inc, cols, rows))
+            self._queue_tx(encode_set_priority(r3, srv_tid, PRIO_NORMAL, 0))
+            self._flush_tx(block_until_empty=True)
+
+    def recreate_terminal(self, spec: TerminalSpec) -> float:
+        t0 = time.perf_counter()
+        tid = spec.term_id
+        srv_tid = self._bench_to_srv[tid]
+        old_inc = self._srv_inc[srv_tid]
+        # Send SIGKILL immediately before respawn so child exits without SIGHUP grace delay.
+        sig_rid = self._alloc_req_id()
+        rid = self._alloc_req_id()
+        self._queue_tx(encode_terminal_signal(sig_rid, srv_tid, old_inc, 3))
+        self._queue_tx(encode_terminal_respawn(rid, srv_tid, old_inc, spec.command))
+        self._flush_tx(block_until_empty=True)
+        rep = self._wait_replies({rid}, timeout_secs=10.0)
+        rop, rpay = rep[rid]
+        if rop != OP_TERMINAL_RESPAWN_RESPONSE:
+            code, msg = decode_error(rpay) if rop == OP_ERROR else (rop, "")
+            raise RuntimeError(f"TERMINAL_RESPAWN failed for tid={tid}: {code} {msg}")
+        _stid, new_inc, cols, rows = decode_terminal_info_ref(rpay)
+        self._srv_inc[srv_tid] = new_inc
+        self._last_seq[srv_tid] = 0
+        self.screens[tid] = VT100Screen(cols=cols, rows=rows)
+        return (time.perf_counter() - t0) * 1000.0
+
+    def set_slow_readers(self, slow_ids: set[int]) -> None:
+        prev_slow = self.slow_readers
+        self.slow_readers = set(slow_ids)
+        newly_slow = self.slow_readers - prev_slow
+        resumed = prev_slow - self.slow_readers
+        for tid in newly_slow:
+            srv_tid = self._bench_to_srv.get(tid)
+            if srv_tid is not None:
+                rid = self._alloc_req_id()
+                self._queue_tx(encode_set_priority(rid, srv_tid, PRIO_PAUSED, 0))
+        for tid in resumed:
+            srv_tid = self._bench_to_srv.get(tid)
+            if srv_tid is not None:
+                prio = PRIO_HIGH if tid == self.focused_tid else PRIO_NORMAL
+                rid = self._alloc_req_id()
+                self._queue_tx(encode_set_priority(rid, srv_tid, prio, 0))
+        self._flush_tx(block_until_empty=True)
+
+    def poll_io(self, timeout_secs: float = 0.01) -> set[int]:
+        self._flush_tx(block_until_empty=False)
+        if self._read_nonblocking() > 0 or self._pending_msgs or self._bg_queue:
+            return self._dispatch_messages()
+        if self._sock is None:
+            return set()
+        events = self._selector.select(timeout=timeout_secs)
+        if events:
+            self._read_nonblocking()
+            return self._dispatch_messages()
+        return set()
+
+    def queue_peaks(self) -> dict[str, object] | None:
+        if self._cached_metrics is not None:
+            return self._cached_metrics
+        if self.server_pid > 0 and _pid_alive(self.server_pid):
+            try:
+                os.kill(self.server_pid, signal.SIGUSR1)
+                deadline = time.monotonic() + 0.25
+                while time.monotonic() < deadline:
+                    if os.path.isfile(self._metrics_path):
+                        raw = open(self._metrics_path, "r", encoding="utf-8").read()
+                        if raw.strip():
+                            self._cached_metrics = json.loads(raw)
+                            return self._cached_metrics
+                    time.sleep(0.01)
+            except Exception:
+                pass
+        return self._cached_metrics
+
+    def cleanup(self) -> dict[str, object]:
+        if self._cleaned:
+            return {}
+        self._cleaned = True
+
+        # Snapshot queue peaks right before shutdown if not already captured.
+        if self._cached_metrics is None:
+            self.queue_peaks()
+
+        if self._sock is not None:
+            try:
+                self._selector.unregister(self._sock.fileno())
+            except Exception:
+                pass
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+        try:
+            self._selector.close()
+        except Exception:
+            pass
+
+        if self._daemon is not None:
+            _kill_proc_group(self._daemon)
+            _reap_proc_group(self._daemon, grace=2.0)
+            if self._daemon.stderr is not None:
+                try:
+                    self._daemon.stderr.close()
+                except OSError:
+                    pass
+
+        # Read final metrics written on shutdown if still missing.
+        if self._cached_metrics is None and os.path.isfile(self._metrics_path):
+            try:
+                self._cached_metrics = json.loads(
+                    open(self._metrics_path, "r", encoding="utf-8").read()
+                )
+            except Exception:
+                pass
+
+        server_alive_after = _pid_alive(self.server_pid) if self.server_pid > 0 else False
+        try:
+            shutil.rmtree(self.socket_dir, ignore_errors=False)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            shutil.rmtree(self.socket_dir, ignore_errors=True)
+
+        return {
+            "server_pid": self.server_pid,
+            "server_alive_after_cleanup": server_alive_after,
+            "socket_dir_exists_after_cleanup": os.path.exists(self.socket_dir),
+            "helpers_alive_after_cleanup": 0,
+        }

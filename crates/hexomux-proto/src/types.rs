@@ -806,6 +806,22 @@ impl GridRow {
         }
     }
 
+    /// Encode this row's canonical Protocol v1 wire representation (RLE + style reuse) into a
+    /// standalone byte vector suitable for zero-copy caching across subscribers.
+    pub fn encode_wire_bytes(&self, expected_cols: u16) -> Result<Vec<u8>, ProtocolError> {
+        let mut w = WireWriter::with_capacity(usize::from(expected_cols) * 2 + 8);
+        self.encode(expected_cols, &mut w)?;
+        Ok(w.into_bytes())
+    }
+
+    /// Decode a standalone Protocol v1 wire-encoded row produced by [`Self::encode_wire_bytes`].
+    pub fn decode_wire_bytes(expected_cols: u16, bytes: &[u8]) -> Result<Self, ProtocolError> {
+        let mut r = WireReader::new(bytes);
+        let row = Self::decode(expected_cols, &mut r)?;
+        r.finish()?;
+        Ok(row)
+    }
+
     pub(crate) fn encode(
         &self,
         expected_cols: u16,
@@ -822,28 +838,26 @@ impl GridRow {
             });
         }
         w.write_u8(self.flags.0);
+        let count_offset = w.len();
+        w.write_u16(0);
 
-        // Coalesce consecutive identical cells into runs.
-        let mut runs: Vec<(&Cell, u16)> = Vec::with_capacity(self.cells.len());
-        for cell in &self.cells {
-            if let Some((prev, count)) = runs.last_mut() {
-                if *prev == cell && *count < u16::MAX {
-                    *count += 1;
-                    continue;
-                }
-            }
-            runs.push((cell, 1));
-        }
-
-        let entry_count = u16::try_from(runs.len()).map_err(|_| ProtocolError::LimitExceeded {
-            field: "grid_row.runs",
-            len: runs.len(),
-            max: usize::from(u16::MAX),
-        })?;
-        w.write_u16(entry_count);
-
+        let mut entry_count: usize = 0;
         let mut prev_style: Option<CellStyle> = None;
-        for (cell, repeat) in runs {
+        let mut idx = 0usize;
+        let total = self.cells.len();
+
+        while idx < total {
+            let cell = &self.cells[idx];
+            let mut repeat: u16 = 1;
+            while idx + usize::from(repeat) < total
+                && repeat < u16::MAX
+                && self.cells[idx + usize::from(repeat)] == *cell
+            {
+                repeat += 1;
+            }
+            idx += usize::from(repeat);
+            entry_count += 1;
+
             let content_kind: u8 = match &cell.content {
                 CellContent::Empty => 0,
                 CellContent::Char(ch) if (*ch as u32) < 0x80 => 1,
@@ -898,6 +912,14 @@ impl GridRow {
                 }
             }
         }
+
+        let entry_count_u16 =
+            u16::try_from(entry_count).map_err(|_| ProtocolError::LimitExceeded {
+                field: "grid_row.runs",
+                len: entry_count,
+                max: usize::from(u16::MAX),
+            })?;
+        w.patch_u16(count_offset, entry_count_u16);
         Ok(())
     }
 

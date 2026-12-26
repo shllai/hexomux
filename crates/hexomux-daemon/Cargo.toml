@@ -18,7 +18,7 @@ path = "src/bin/hexomuxd.rs"
 ghostty-vt = "0.9.0"
 hexomux-proto = { path = "../hexomux-proto" }
 pty-process = { version = "0.5.4", features = ["async"] }
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["net", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "process", "signal", "macros"] }

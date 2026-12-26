@@ -7,7 +7,13 @@ import signal
 import time
 from dataclasses import dataclass
 
-from .backends import MuxBackend, TerminalSpec, TmuxAttachBackend, TmuxStreamMuxBackend
+from .backends import (
+    HexoMuxBackend,
+    MuxBackend,
+    TerminalSpec,
+    TmuxAttachBackend,
+    TmuxStreamMuxBackend,
+)
 from .metrics import ResourceTracker, compute_percentiles, read_system_pty_count
 from .oracle import (
     Mismatch,
@@ -104,6 +110,8 @@ def make_backend(backend_name: str, binary_path: str) -> MuxBackend:
         return TmuxAttachBackend(binary_path)
     if backend_name == "stream-mux":
         return TmuxStreamMuxBackend(binary_path)
+    if backend_name == "hexomux":
+        return HexoMuxBackend(binary_path)
     raise ValueError(f"unsupported backend: {backend_name!r}")
 
 
@@ -627,8 +635,13 @@ def run_cell(cfg: RunConfig) -> dict[str, object]:
             and echo_missed == 0
         )
 
+        # Capture backend-specific queue/staging peaks before teardown
+        queue_peaks = backend.queue_peaks()
+
         # Teardown & leak check
         cleanup_report = backend.cleanup()
+        if queue_peaks is None:
+            queue_peaks = backend.queue_peaks()
         pty_after = read_system_pty_count()
         cleanup_ok = (
             not cleanup_report.get("server_alive_after_cleanup", False)
@@ -671,6 +684,7 @@ def run_cell(cfg: RunConfig) -> dict[str, object]:
                 "operations": churn_ops,
                 "latency": compute_percentiles(churn_latencies_ms),
             },
+            "queue_peaks": queue_peaks,
             "screen_correctness": {
                 "passed": screen_passed,
                 "terminals_checked": cfg.scale,

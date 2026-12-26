@@ -1205,6 +1205,130 @@ impl Message {
         )
     }
 
+    /// Encode a `GRID_SNAPSHOT` directly from pre-encoded [`GridRow::encode_wire_bytes`] slices
+    /// into one or more bounded wire frames without cloning [`GridRow`] cell vectors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_grid_snapshot_preencoded_frames<S: AsRef<[u8]>>(
+        terminal_ref: TerminalRef,
+        frame_seq: u64,
+        cols: u16,
+        rows: u16,
+        screen: ScreenKind,
+        cursor: CursorState,
+        modes: TerminalModes,
+        title: &str,
+        scrollback_lines: u32,
+        preencoded_rows: &[S],
+        max_frame_payload: u32,
+        stream_id: u32,
+    ) -> Result<Vec<Frame>, ProtocolError> {
+        validate_grid_dims(cols, rows)?;
+        if frame_seq == 0 {
+            return Err(ProtocolError::InvalidValue {
+                field: "frame_seq",
+                detail: "frame_seq must be >= 1".into(),
+            });
+        }
+        if preencoded_rows.len() != usize::from(rows) {
+            return Err(ProtocolError::InvalidValue {
+                field: "rows_data",
+                detail: format!(
+                    "snapshot has {} rows, expected {}",
+                    preencoded_rows.len(),
+                    rows
+                ),
+            });
+        }
+        let rows_bytes: usize = preencoded_rows.iter().map(|r| r.as_ref().len()).sum();
+        let mut w = WireWriter::with_capacity(64 + title.len() + rows_bytes);
+        terminal_ref.encode(&mut w);
+        w.write_u64(frame_seq);
+        w.write_u16(cols);
+        w.write_u16(rows);
+        w.write_u8(screen as u8);
+        cursor.encode(&mut w);
+        w.write_u32(modes.0);
+        w.write_str_u16("title", title, MAX_TITLE_LEN)?;
+        w.write_u32(scrollback_lines);
+        for row_bytes in preencoded_rows {
+            w.write_raw(row_bytes.as_ref());
+        }
+        fragment_payload(
+            Opcode::GridSnapshot.to_u16(),
+            0,
+            w.as_slice(),
+            max_frame_payload.min(MAX_FRAME_PAYLOAD_LEN),
+            stream_id,
+        )
+    }
+
+    /// Encode a `GRID_UPDATE` directly from pre-encoded `(row_index, row_bytes)` pairs into one or
+    /// more bounded wire frames without cloning [`GridRow`] cell vectors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_grid_update_preencoded_frames<S: AsRef<[u8]>>(
+        terminal_ref: TerminalRef,
+        base_seq: u64,
+        frame_seq: u64,
+        cols: u16,
+        rows: u16,
+        screen: ScreenKind,
+        cursor: CursorState,
+        modes: TerminalModes,
+        title: Option<&str>,
+        scrollback_lines: u32,
+        dirty_rows: &[(u16, S)],
+        max_frame_payload: u32,
+        stream_id: u32,
+    ) -> Result<Vec<Frame>, ProtocolError> {
+        validate_grid_dims(cols, rows)?;
+        if base_seq == 0 || frame_seq <= base_seq {
+            return Err(ProtocolError::InvalidValue {
+                field: "frame_seq",
+                detail: format!(
+                    "grid update requires 1 <= base_seq ({base_seq}) < frame_seq ({frame_seq})"
+                ),
+            });
+        }
+        if dirty_rows.len() > usize::from(rows) {
+            return Err(ProtocolError::LimitExceeded {
+                field: "dirty_rows",
+                len: dirty_rows.len(),
+                max: usize::from(rows),
+            });
+        }
+        let rows_bytes: usize = dirty_rows.iter().map(|(_, r)| 2 + r.as_ref().len()).sum();
+        let title_cap = title.map_or(0, str::len);
+        let mut w = WireWriter::with_capacity(72 + title_cap + rows_bytes);
+        terminal_ref.encode(&mut w);
+        w.write_u64(base_seq);
+        w.write_u64(frame_seq);
+        w.write_u16(cols);
+        w.write_u16(rows);
+        w.write_u8(screen as u8);
+        cursor.encode(&mut w);
+        w.write_u32(modes.0);
+        w.write_opt_str_u16("title", title, MAX_TITLE_LEN)?;
+        w.write_u32(scrollback_lines);
+        w.write_u16(dirty_rows.len() as u16);
+        for (row_index, row_bytes) in dirty_rows {
+            if *row_index >= rows {
+                return Err(ProtocolError::InvalidValue {
+                    field: "dirty_row.row_index",
+                    detail: format!("row_index {} >= rows {}", row_index, rows),
+                });
+            }
+            w.write_u16(*row_index);
+            w.write_raw(row_bytes.as_ref());
+        }
+        fragment_payload(
+            Opcode::GridUpdate.to_u16(),
+            0,
+            w.as_slice(),
+            max_frame_payload.min(MAX_FRAME_PAYLOAD_LEN),
+            stream_id,
+        )
+    }
+
     /// Decode a reassembled message into `(request_id, Message)`.
     pub fn from_reassembled(msg: &ReassembledMessage) -> Result<(u32, Self), ProtocolError> {
         let opcode =

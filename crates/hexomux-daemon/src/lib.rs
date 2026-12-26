@@ -5,6 +5,7 @@
 //! streams Wire Protocol v1 (`HMXP`) atomic `GRID_SNAPSHOT` and dirty-row `GRID_UPDATE` frames.
 
 pub mod manifest;
+pub mod scheduler;
 pub mod server;
 pub mod shard;
 pub mod vt;
@@ -12,6 +13,7 @@ pub mod vt;
 pub use manifest::{
     split_labels_from_env, Manifest, TerminalDescriptor, LABEL_ENV_PREFIX, MANIFEST_SCHEMA_VERSION,
 };
+pub use scheduler::{BackpressureConfig, SchedulerMetricsSnapshot};
 pub use server::{
     run_daemon_foreground, spawn_daemon, DaemonConfig, DaemonHandle, SERVER_CAPABILITIES,
 };

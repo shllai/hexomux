@@ -40,6 +40,20 @@ def _discover_workload_bin(repo_root: Path) -> str:
     )
 
 
+def _discover_hexomuxd_bin(repo_root: Path) -> str:
+    candidates = [
+        repo_root / "target" / "release" / "hexomuxd",
+        repo_root / "target" / "debug" / "hexomuxd",
+    ]
+    for c in candidates:
+        if c.is_file() and os.access(c, os.X_OK):
+            return str(c)
+    raise FileNotFoundError(
+        "hexomuxd binary not found; build it with "
+        "`cargo build --release -p hexomux-daemon --bin hexomuxd`"
+    )
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
         description="Run isolated HexoMux before/after benchmark shards."
@@ -47,13 +61,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument(
         "--backend",
         required=True,
-        choices=["tmux-attach", "stream-mux"],
+        choices=["tmux-attach", "stream-mux", "hexomux"],
         help="Multiplexer backend under test.",
     )
     p.add_argument(
         "--tmux-bin",
         default=None,
         help="Path to tmux binary (defaults to `tmux` on PATH).",
+    )
+    p.add_argument(
+        "--hexomuxd-bin",
+        default=None,
+        help="Path to compiled `hexomuxd` binary (defaults to target/release/hexomuxd).",
     )
     p.add_argument(
         "--commit-sha",
@@ -125,6 +144,16 @@ def _format_cell_summary(res: dict[str, object]) -> str:
     fr = res["neighbor_freshness"]  # type: ignore[index]
     sc = res["screen_correctness"]  # type: ignore[index]
     status = "PASS" if res["passed"] else "FAIL"
+    qp = res.get("queue_peaks")
+    qp_str = ""
+    if isinstance(qp, dict):
+        qp_str = (
+            f" | qpeak dirty={qp.get('peak_dirty_queue_len', 0)} "
+            f"ctrl={qp.get('peak_ctrl_queue_len', 0)} "
+            f"stg={qp.get('peak_total_staging_bytes', 0)/1024:.1f}KiB "
+            f"coal={qp.get('coalesced_frames', 0)} "
+            f"resync={qp.get('laggard_resyncs', 0)}"
+        )
     return (
         f"  [{status}] {res['backend']} N={res['scale']} {res['workload']:13s} | "
         f"echo p50/p95/p99={echo['p50_ms']}/{echo['p95_ms']}/{echo['p99_ms']}ms (n={echo['sample_count']}) | "
@@ -133,8 +162,8 @@ def _format_cell_summary(res: dict[str, object]) -> str:
         f"rss srv+hlp={rsrc['mux_total_rss_mib_peak']}MiB | "
         f"ptys={rsrc['total_ptys_peak']} | "
         f"rx={thr['rx_bytes_per_sec']/1024:.1f}KiB/s | "
-        f"ok={sc['terminals_passed']}/{sc['terminals_checked']} mm={sc['mismatch_count']} | "
-        f"wall={res['total_wall_secs']}s"
+        f"ok={sc['terminals_passed']}/{sc['terminals_checked']} mm={sc['mismatch_count']}"
+        f"{qp_str} | wall={res['total_wall_secs']}s"
     )
 
 
@@ -142,10 +171,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     repo_root = _BENCH_DIR.parent
 
-    tmux_bin = args.tmux_bin or shutil.which("tmux")
-    if not tmux_bin:
-        print("error: tmux binary not found (pass --tmux-bin)", file=sys.stderr)
-        return 2
+    if args.backend == "hexomux":
+        backend_bin = args.hexomuxd_bin or _discover_hexomuxd_bin(repo_root)
+    else:
+        backend_bin = args.tmux_bin or shutil.which("tmux")
+        if not backend_bin:
+            print("error: tmux binary not found (pass --tmux-bin)", file=sys.stderr)
+            return 2
 
     workload_bin = args.workload_bin or _discover_workload_bin(repo_root)
 
@@ -195,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
 
         cfg = RunConfig(
             backend_name=args.backend,
-            binary_path=tmux_bin,
+            binary_path=backend_bin,
             workload_bin=workload_bin,
             scale=args.scale,
             workload_name=wname,
@@ -216,8 +248,9 @@ def main(argv: list[str] | None = None) -> int:
 
     shard_wall = round(time.monotonic() - t_shard_start, 3)
 
+    bin_flag = "--hexomuxd-bin" if args.backend == "hexomux" else "--tmux-bin"
     replay_cmd = (
-        f"python3 bench/run_bench.py --backend {args.backend} --tmux-bin {tmux_bin} "
+        f"python3 bench/run_bench.py --backend {args.backend} {bin_flag} {backend_bin} "
         f"--scale {args.scale} --shard {shard_label} --duration-secs {args.duration_secs} "
         f"--wall-timeout-secs {args.wall_timeout_secs}"
     )
@@ -239,8 +272,8 @@ def main(argv: list[str] | None = None) -> int:
         "passed": all_passed and not any_timeout,
         "replay_command": replay_cmd,
         "hardware": collect_hardware_metadata(
-            tmux_a_bin=tmux_bin if args.backend == "tmux-attach" else None,
-            tmux_b_bin=tmux_bin if args.backend == "stream-mux" else None,
+            tmux_a_bin=backend_bin if args.backend == "tmux-attach" else None,
+            tmux_b_bin=backend_bin if args.backend == "stream-mux" else None,
         ),
         "cells": results,
     }

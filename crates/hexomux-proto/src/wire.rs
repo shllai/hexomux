@@ -25,6 +25,20 @@ impl WireWriter {
         &self.buf
     }
 
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    pub fn patch_u16(&mut self, offset: usize, v: u16) {
+        let bytes = v.to_le_bytes();
+        self.buf[offset] = bytes[0];
+        self.buf[offset + 1] = bytes[1];
+    }
+
     pub fn write_u8(&mut self, v: u8) {
         self.buf.push(v);
     }

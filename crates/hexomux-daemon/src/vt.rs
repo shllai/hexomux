@@ -11,7 +11,7 @@ use ghostty_vt::mouse::{
 };
 use ghostty_vt::render::{CellIterator, CursorVisualStyle, Dirty, RowIterator};
 use ghostty_vt::screen::{CellContentTag, CellWide, Screen, TrackedGridRef};
-use ghostty_vt::style::{PaletteIndex, RgbColor, StyleColor, Underline};
+use ghostty_vt::style::{Id as StyleId, PaletteIndex, RgbColor, StyleColor, Underline};
 use ghostty_vt::terminal::{
     ClipboardLocation, Mode as TermMode, Point, PointCoordinate, PointSpace,
     ProgressState as GhosttyProgressState, ScrollViewport,
@@ -20,10 +20,10 @@ use ghostty_vt::{Event as VtEvent, RenderState, Terminal, TerminalOptions};
 
 use hexomux_proto::{
     Cell, CellAttrs, CellContent, CellStyle, CellWidth, ClipboardTarget, Color, CursorShape,
-    CursorState, DirtyRow, GridRow, KeyCode, KeyEventKind, Message, Modifiers, MouseButton,
-    MouseEventKind, MouseTrackingMode, ProgressState, RowFlags, ScreenKind, ScrollbackAnchor,
-    ScrollbackPageFlags, TerminalEvent, TerminalModes, TerminalRef, MAX_GRAPHEME_BYTES,
-    MAX_HYPERLINK_URI_LEN, MAX_PASTE_LEN, MAX_TITLE_LEN,
+    CursorState, DirtyRow, Frame, GridRow, KeyCode, KeyEventKind, Message, Modifiers, MouseButton,
+    MouseEventKind, MouseTrackingMode, ProgressState, ProtocolError, RowFlags, ScreenKind,
+    ScrollbackAnchor, ScrollbackPageFlags, TerminalEvent, TerminalModes, TerminalRef,
+    MAX_GRAPHEME_BYTES, MAX_HYPERLINK_URI_LEN, MAX_PASTE_LEN, MAX_TITLE_LEN,
 };
 
 /// Default per-terminal scrollback memory cap (16 MiB) paired with a 10,000-line cap.
@@ -48,7 +48,9 @@ pub struct CanonicalGrid {
     pub modes: TerminalModes,
     pub title: String,
     pub scrollback_lines: u32,
-    pub rows_data: Vec<Arc<GridRow>>,
+    /// Pre-encoded Protocol v1 wire bytes for each row (shared across subscribers with zero cloning,
+    /// ~3 KiB per 80x24 terminal instead of ~92 KiB of unpacked `Cell` vectors).
+    pub row_wire: Vec<Arc<[u8]>>,
     pub row_seq: Vec<u64>,
     pub frame_seq: u64,
     /// Minimum `frame_seq` at which a full `GRID_SNAPSHOT` became mandatory (resize, screen switch,
@@ -56,12 +58,15 @@ pub struct CanonicalGrid {
     /// full atomic `GRID_SNAPSHOT`.
     pub snapshot_seq: u64,
     pub title_seq: u64,
+    /// True if any cell in the current viewport carries a non-zero OSC 8 `hyperlink_id`.
+    pub has_hyperlinks: bool,
 }
 
 impl CanonicalGrid {
     pub fn blank(cols: u16, rows: u16) -> Self {
         let count = usize::from(rows);
-        let blank_row = Arc::new(GridRow::blank(cols));
+        let blank_row = GridRow::blank(cols);
+        let blank_wire: Arc<[u8]> = blank_row.encode_wire_bytes(cols).unwrap_or_default().into();
         Self {
             cols,
             rows,
@@ -76,16 +81,106 @@ impl CanonicalGrid {
             modes: TerminalModes(TerminalModes::AUTO_WRAP),
             title: String::new(),
             scrollback_lines: 0,
-            rows_data: vec![blank_row; count],
+            row_wire: vec![blank_wire; count],
             row_seq: vec![1; count],
             frame_seq: 1,
             snapshot_seq: 1,
             title_seq: 1,
+            has_hyperlinks: false,
         }
+    }
+
+    /// Decode a single row from its cached wire representation into a [`GridRow`].
+    pub fn decode_row(&self, idx: usize) -> Option<GridRow> {
+        let wire = self.row_wire.get(idx)?;
+        GridRow::decode_wire_bytes(self.cols, wire).ok()
+    }
+
+    /// Encode a full atomic `GRID_SNAPSHOT` directly into wire frames using cached row wire bytes
+    /// (zero `GridRow` / `Cell` cloning).
+    pub fn snapshot_frames(
+        &self,
+        terminal_ref: TerminalRef,
+        max_frame_payload: u32,
+        stream_id: u32,
+    ) -> Result<Vec<Frame>, ProtocolError> {
+        Message::encode_grid_snapshot_preencoded_frames(
+            terminal_ref,
+            self.frame_seq,
+            self.cols,
+            self.rows,
+            self.screen,
+            self.cursor,
+            self.modes,
+            &self.title,
+            self.scrollback_lines,
+            &self.row_wire,
+            max_frame_payload,
+            stream_id,
+        )
+    }
+
+    /// Encode either an atomic `GRID_SNAPSHOT` or a coalesced dirty-row `GRID_UPDATE` directly
+    /// into wire frames using cached row wire bytes (zero `GridRow` / `Cell` cloning).
+    pub fn frames_for_subscriber(
+        &self,
+        terminal_ref: TerminalRef,
+        base_seq: u64,
+        force_snapshot: bool,
+        max_frame_payload: u32,
+        stream_id: u32,
+    ) -> Option<Result<Vec<Frame>, ProtocolError>> {
+        if force_snapshot
+            || base_seq == 0
+            || base_seq < self.snapshot_seq
+            || base_seq > self.frame_seq
+        {
+            return Some(self.snapshot_frames(terminal_ref, max_frame_payload, stream_id));
+        }
+        if base_seq == self.frame_seq {
+            return None;
+        }
+
+        let mut dirty_rows: Vec<(u16, &[u8])> = Vec::new();
+        for (idx, wire) in self.row_wire.iter().enumerate() {
+            if self.row_seq.get(idx).copied().unwrap_or(0) > base_seq {
+                dirty_rows.push((idx as u16, wire.as_ref()));
+            }
+        }
+
+        let title = if self.title_seq > base_seq {
+            Some(self.title.as_str())
+        } else {
+            None
+        };
+
+        Some(Message::encode_grid_update_preencoded_frames(
+            terminal_ref,
+            base_seq,
+            self.frame_seq,
+            self.cols,
+            self.rows,
+            self.screen,
+            self.cursor,
+            self.modes,
+            title,
+            self.scrollback_lines,
+            &dirty_rows,
+            max_frame_payload,
+            stream_id,
+        ))
     }
 
     /// Build a full atomic `GRID_SNAPSHOT` message for this canonical state.
     pub fn snapshot_message(&self, terminal_ref: TerminalRef) -> Message {
+        let rows_data = self
+            .row_wire
+            .iter()
+            .map(|w| {
+                GridRow::decode_wire_bytes(self.cols, w)
+                    .unwrap_or_else(|_| GridRow::blank(self.cols))
+            })
+            .collect();
         Message::GridSnapshot {
             terminal_ref,
             frame_seq: self.frame_seq,
@@ -96,7 +191,7 @@ impl CanonicalGrid {
             modes: self.modes,
             title: self.title.clone(),
             scrollback_lines: self.scrollback_lines,
-            rows_data: self.rows_data.iter().map(|r| (**r).clone()).collect(),
+            rows_data,
         }
     }
 
@@ -123,11 +218,13 @@ impl CanonicalGrid {
         }
 
         let mut dirty_rows = Vec::new();
-        for (idx, row) in self.rows_data.iter().enumerate() {
+        for (idx, wire) in self.row_wire.iter().enumerate() {
             if self.row_seq.get(idx).copied().unwrap_or(0) > base_seq {
+                let row = GridRow::decode_wire_bytes(self.cols, wire)
+                    .unwrap_or_else(|_| GridRow::blank(self.cols));
                 dirty_rows.push(DirtyRow {
                     row_index: idx as u16,
-                    row: (**row).clone(),
+                    row,
                 });
             }
         }
@@ -336,6 +433,7 @@ pub struct VtEngine {
     grid: CanonicalGrid,
     render_held: bool,
     grapheme_scratch: String,
+    row_scratch: GridRow,
     uri_scratch: Vec<u8>,
     osc8_observer: Osc8Observer,
     hyperlinks: HyperlinkTable,
@@ -412,6 +510,10 @@ impl VtEngine {
             grid: CanonicalGrid::blank(cols, rows),
             render_held: false,
             grapheme_scratch: String::with_capacity(64),
+            row_scratch: GridRow {
+                flags: RowFlags::NONE,
+                cells: Vec::with_capacity(usize::from(cols)),
+            },
             uri_scratch: Vec::with_capacity(256),
             osc8_observer: Osc8Observer::default(),
             hyperlinks: HyperlinkTable::default(),
@@ -444,9 +546,12 @@ impl VtEngine {
         self.focused == Some(true)
     }
 
-    /// Feed raw PTY output bytes into `libghostty-vt` and update the canonical grid, scrollback
-    /// line anchors, and one-shot terminal events.
-    pub fn feed(&mut self, bytes: &[u8]) -> Result<VtStepOutput, String> {
+    /// Feed raw PTY output bytes into `libghostty-vt` without materializing [`CanonicalGrid`].
+    ///
+    /// Preserves 100% of scrollback, stable anchors, VT state, ordered terminal events, and
+    /// immediate PTY query replies (`DSR`/`DA`/`DECRQM`) while allowing background/paused terminals
+    /// to coalesce expensive cell extraction.
+    pub fn feed_bytes(&mut self, bytes: &[u8]) -> VtStepOutput {
         self.osc8_observer.feed(bytes);
         self.term.vt_write(bytes);
 
@@ -505,8 +610,25 @@ impl VtEngine {
         // Also check the mode flag directly in case 2026 was toggled in the same chunk.
         self.render_held = self.term.mode(TermMode::SYNC_OUTPUT).unwrap_or(false);
         out.sync_held = self.render_held;
+        out
+    }
 
-        if !self.render_held {
+    /// Materialize the canonical grid from `libghostty-vt` right now, returning
+    /// `(grid_changed, hyperlink_events)`.
+    pub fn sync_grid_now(
+        &mut self,
+        force_snapshot: bool,
+    ) -> Result<(bool, Vec<TerminalEvent>), String> {
+        let mut events = Vec::new();
+        let changed = self.sync_grid(force_snapshot, &mut events)?;
+        Ok((changed, events))
+    }
+
+    /// Feed raw PTY output bytes into `libghostty-vt` and immediately update the canonical grid,
+    /// scrollback line anchors, and one-shot terminal events.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<VtStepOutput, String> {
+        let mut out = self.feed_bytes(bytes);
+        if !out.sync_held {
             out.grid_changed = self.sync_grid(false, &mut out.events)?;
         }
         Ok(out)
@@ -1142,15 +1264,16 @@ impl VtEngine {
         let row_count = usize::from(rows);
 
         if must_snapshot {
-            let mut new_rows = Vec::with_capacity(row_count);
+            let mut new_wire = Vec::with_capacity(row_count);
             {
                 let mut ri = self
                     .row_iter
                     .update(&snap)
                     .map_err(|e| format!("ghostty rows.update failed: {e}"))?;
                 let mut y = 0u32;
+                let mut any_links = false;
                 while let Some(row) = ri.next() {
-                    new_rows.push(Arc::new(extract_row(
+                    let row_linked = extract_row_into(
                         row,
                         &mut self.cell_iter,
                         cols,
@@ -1163,18 +1286,34 @@ impl VtEngine {
                         &mut self.hyperlinks,
                         &mut self.uri_scratch,
                         Some(out_events),
-                    )?));
+                        &mut self.row_scratch,
+                    )?;
+                    any_links |= row_linked;
+                    let wire: Arc<[u8]> = self
+                        .row_scratch
+                        .encode_wire_bytes(cols)
+                        .map_err(|e| format!("row wire encode failed: {e}"))?
+                        .into();
+                    new_wire.push(wire);
                     y += 1;
                 }
+                self.grid.has_hyperlinks = any_links;
             }
-            while new_rows.len() < row_count {
-                new_rows.push(Arc::new(GridRow::blank(cols)));
+            if new_wire.len() < row_count {
+                let blank = GridRow::blank(cols);
+                let blank_wire: Arc<[u8]> = blank
+                    .encode_wire_bytes(cols)
+                    .map_err(|e| format!("blank wire encode failed: {e}"))?
+                    .into();
+                while new_wire.len() < row_count {
+                    new_wire.push(Arc::clone(&blank_wire));
+                }
             }
-            new_rows.truncate(row_count);
+            new_wire.truncate(row_count);
 
             self.grid.cols = cols;
             self.grid.rows = rows;
-            self.grid.rows_data = new_rows;
+            self.grid.row_wire = new_wire;
             self.grid.row_seq = vec![next_seq; row_count];
             self.grid.snapshot_seq = next_seq;
         } else if dirty == Dirty::Full {
@@ -1183,9 +1322,10 @@ impl VtEngine {
                 .update(&snap)
                 .map_err(|e| format!("ghostty rows.update failed: {e}"))?;
             let mut y = 0usize;
+            let mut any_links = false;
             while let Some(row) = ri.next() {
-                if y < self.grid.rows_data.len() {
-                    let extracted = extract_row(
+                if y < self.grid.row_wire.len() {
+                    let row_linked = extract_row_into(
                         row,
                         &mut self.cell_iter,
                         cols,
@@ -1198,14 +1338,21 @@ impl VtEngine {
                         &mut self.hyperlinks,
                         &mut self.uri_scratch,
                         Some(out_events),
+                        &mut self.row_scratch,
                     )?;
-                    if *self.grid.rows_data[y] != extracted {
-                        self.grid.rows_data[y] = Arc::new(extracted);
+                    any_links |= row_linked;
+                    let wire = self
+                        .row_scratch
+                        .encode_wire_bytes(cols)
+                        .map_err(|e| format!("row wire encode failed: {e}"))?;
+                    if self.grid.row_wire[y].as_ref() != wire.as_slice() {
+                        self.grid.row_wire[y] = wire.into();
                         self.grid.row_seq[y] = next_seq;
                     }
                 }
                 y += 1;
             }
+            self.grid.has_hyperlinks = any_links;
         } else if dirty == Dirty::Partial {
             let mut ri = self
                 .row_iter
@@ -1213,8 +1360,8 @@ impl VtEngine {
                 .map_err(|e| format!("ghostty rows.update failed: {e}"))?;
             while let Some((y, row)) = ri.next_dirty() {
                 let idx = usize::from(y);
-                if idx < self.grid.rows_data.len() {
-                    let extracted = extract_row(
+                if idx < self.grid.row_wire.len() {
+                    let row_linked = extract_row_into(
                         row,
                         &mut self.cell_iter,
                         cols,
@@ -1227,9 +1374,19 @@ impl VtEngine {
                         &mut self.hyperlinks,
                         &mut self.uri_scratch,
                         Some(out_events),
+                        &mut self.row_scratch,
                     )?;
-                    self.grid.rows_data[idx] = Arc::new(extracted);
-                    self.grid.row_seq[idx] = next_seq;
+                    if row_linked {
+                        self.grid.has_hyperlinks = true;
+                    }
+                    let wire = self
+                        .row_scratch
+                        .encode_wire_bytes(cols)
+                        .map_err(|e| format!("row wire encode failed: {e}"))?;
+                    if self.grid.row_wire[idx].as_ref() != wire.as_slice() {
+                        self.grid.row_wire[idx] = wire.into();
+                        self.grid.row_seq[idx] = next_seq;
+                    }
                 }
             }
         }
@@ -1263,8 +1420,46 @@ fn extract_row(
     osc8_observer: &Osc8Observer,
     hyperlinks: &mut HyperlinkTable,
     uri_scratch: &mut Vec<u8>,
-    mut out_events: Option<&mut Vec<TerminalEvent>>,
+    out_events: Option<&mut Vec<TerminalEvent>>,
 ) -> Result<GridRow, String> {
+    let mut out_row = GridRow {
+        flags: RowFlags::NONE,
+        cells: Vec::with_capacity(usize::from(cols)),
+    };
+    let _ = extract_row_into(
+        row,
+        cell_iter,
+        cols,
+        grapheme_scratch,
+        term,
+        point_space,
+        row_y,
+        extract_hyperlinks,
+        osc8_observer,
+        hyperlinks,
+        uri_scratch,
+        out_events,
+        &mut out_row,
+    )?;
+    Ok(out_row)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_row_into(
+    row: &ghostty_vt::render::RowIteration<'_>,
+    cell_iter: &mut CellIterator,
+    cols: u16,
+    grapheme_scratch: &mut String,
+    term: &Terminal,
+    point_space: PointSpace,
+    row_y: u32,
+    extract_hyperlinks: bool,
+    osc8_observer: &Osc8Observer,
+    hyperlinks: &mut HyperlinkTable,
+    uri_scratch: &mut Vec<u8>,
+    mut out_events: Option<&mut Vec<TerminalEvent>>,
+    out_row: &mut GridRow,
+) -> Result<bool, String> {
     let raw_row = row
         .raw_row()
         .map_err(|e| format!("ghostty raw_row failed: {e}"))?;
@@ -1273,104 +1468,216 @@ fn extract_row(
         flags_bits |= RowFlags::WRAPPED;
     }
     let row_has_links = extract_hyperlinks && raw_row.has_hyperlink().unwrap_or(false);
+    let row_styled = raw_row.is_styled().unwrap_or(true);
+    let row_grapheme = raw_row.has_grapheme_cluster().unwrap_or(true);
 
     let target = usize::from(cols);
-    let mut cells = Vec::with_capacity(target);
+    out_row.flags = RowFlags(flags_bits);
+    let cells = &mut out_row.cells;
+    cells.clear();
+    if cells.capacity() < target {
+        cells.reserve(target - cells.capacity());
+    }
     let mut ci = cell_iter
         .update(row)
         .map_err(|e| format!("ghostty cells.update failed: {e}"))?;
 
-    let mut col_x = 0u16;
-    while let Some(cell) = ci.next() {
-        let raw = cell
-            .raw_cell()
-            .map_err(|e| format!("ghostty raw_cell failed: {e}"))?;
-
-        let width = match raw.wide().unwrap_or(CellWide::Narrow) {
-            CellWide::Narrow => CellWidth::Normal,
-            CellWide::Wide => CellWidth::Wide,
-            CellWide::SpacerTail => CellWidth::SpacerTail,
-            CellWide::SpacerHead => CellWidth::SpacerHead,
-        };
-
-        let mut style = if cell.has_styling().unwrap_or(false) {
-            match cell.style() {
-                Ok(st) => map_style(st),
-                Err(_) => CellStyle::default(),
+    let mut found_link = false;
+    if !row_styled && !row_grapheme && !row_has_links {
+        // Fast path for unstyled, non-grapheme, non-hyperlink rows (plain logs, prompts, ASCII):
+        // avoids wide(), has_styling(), style(), and content_tag() FFI calls on ASCII cells.
+        while let Some(cell) = ci.next() {
+            let raw = cell
+                .raw_cell()
+                .map_err(|e| format!("ghostty raw_cell failed: {e}"))?;
+            let cp = raw.codepoint().unwrap_or(0);
+            if cp > 0 && cp < 0x80 {
+                cells.push(Cell {
+                    content: CellContent::Char(cp as u8 as char),
+                    width: CellWidth::Normal,
+                    style: CellStyle::default(),
+                });
+                continue;
             }
-        } else {
-            CellStyle::default()
-        };
 
-        if row_has_links && raw.has_hyperlink().unwrap_or(false) {
-            if let Some(uri) = read_cell_hyperlink_uri(term, point_space, col_x, row_y, uri_scratch)
-            {
-                let id_param = osc8_observer.id_param_for(&uri);
-                style.hyperlink_id = hyperlinks.intern(uri, id_param, out_events.as_deref_mut());
-            }
+            let width = match raw.wide().unwrap_or(CellWide::Narrow) {
+                CellWide::Narrow => CellWidth::Normal,
+                CellWide::Wide => CellWidth::Wide,
+                CellWide::SpacerTail => CellWidth::SpacerTail,
+                CellWide::SpacerHead => CellWidth::SpacerHead,
+            };
+            let mut style = CellStyle::default();
+            let content = if cp != 0 {
+                char::from_u32(cp).map_or(CellContent::Empty, CellContent::Char)
+            } else {
+                match raw.content_tag().unwrap_or(CellContentTag::Codepoint) {
+                    CellContentTag::BgColorPalette => {
+                        if let Ok(PaletteIndex(idx)) = raw.bg_color_palette() {
+                            style.bg = Color::Indexed(idx);
+                        }
+                        CellContent::Empty
+                    }
+                    CellContentTag::BgColorRgb => {
+                        if let Ok(RgbColor { r, g, b }) = raw.bg_color_rgb() {
+                            style.bg = Color::Rgb(r, g, b);
+                        }
+                        CellContent::Empty
+                    }
+                    CellContentTag::Codepoint | CellContentTag::CodepointGrapheme => {
+                        CellContent::Empty
+                    }
+                }
+            };
+            cells.push(Cell {
+                content,
+                width,
+                style,
+            });
         }
+    } else {
+        let mut cached_style: Option<(StyleId, CellStyle)> = None;
+        let mut col_x = 0u16;
+        while let Some(cell) = ci.next() {
+            let raw = cell
+                .raw_cell()
+                .map_err(|e| format!("ghostty raw_cell failed: {e}"))?;
 
-        let tag = raw.content_tag().unwrap_or(CellContentTag::Codepoint);
-        let content = match tag {
-            CellContentTag::Codepoint => {
+            let mut style = if row_styled {
+                match raw.style_id() {
+                    Ok(sid) => {
+                        if let Some((prev_sid, prev_st)) = cached_style {
+                            if prev_sid == sid {
+                                prev_st
+                            } else {
+                                let mapped = if cell.has_styling().unwrap_or(false) {
+                                    cell.style().map(map_style).unwrap_or_default()
+                                } else {
+                                    CellStyle::default()
+                                };
+                                cached_style = Some((sid, mapped));
+                                mapped
+                            }
+                        } else {
+                            let mapped = if cell.has_styling().unwrap_or(false) {
+                                cell.style().map(map_style).unwrap_or_default()
+                            } else {
+                                CellStyle::default()
+                            };
+                            cached_style = Some((sid, mapped));
+                            mapped
+                        }
+                    }
+                    Err(_) => {
+                        if cell.has_styling().unwrap_or(false) {
+                            cell.style().map(map_style).unwrap_or_default()
+                        } else {
+                            CellStyle::default()
+                        }
+                    }
+                }
+            } else {
+                CellStyle::default()
+            };
+
+            if row_has_links && raw.has_hyperlink().unwrap_or(false) {
+                if let Some(uri) =
+                    read_cell_hyperlink_uri(term, point_space, col_x, row_y, uri_scratch)
+                {
+                    let id_param = osc8_observer.id_param_for(&uri);
+                    style.hyperlink_id =
+                        hyperlinks.intern(uri, id_param, out_events.as_deref_mut());
+                    if style.hyperlink_id != 0 {
+                        found_link = true;
+                    }
+                }
+            }
+
+            let tag = raw.content_tag().unwrap_or(CellContentTag::Codepoint);
+            if tag == CellContentTag::Codepoint {
                 let cp = raw.codepoint().unwrap_or(0);
-                if cp == 0 {
+                if cp > 0 && cp < 0x80 {
+                    cells.push(Cell {
+                        content: CellContent::Char(cp as u8 as char),
+                        width: CellWidth::Normal,
+                        style,
+                    });
+                    col_x = col_x.saturating_add(1);
+                    continue;
+                }
+                let width = match raw.wide().unwrap_or(CellWide::Narrow) {
+                    CellWide::Narrow => CellWidth::Normal,
+                    CellWide::Wide => CellWidth::Wide,
+                    CellWide::SpacerTail => CellWidth::SpacerTail,
+                    CellWide::SpacerHead => CellWidth::SpacerHead,
+                };
+                let content = if cp == 0 {
                     CellContent::Empty
                 } else {
-                    match char::from_u32(cp) {
-                        Some(ch) => CellContent::Char(ch),
-                        None => CellContent::Empty,
-                    }
-                }
+                    char::from_u32(cp).map_or(CellContent::Empty, CellContent::Char)
+                };
+                cells.push(Cell {
+                    content,
+                    width,
+                    style,
+                });
+                col_x = col_x.saturating_add(1);
+                continue;
             }
-            CellContentTag::CodepointGrapheme => {
-                grapheme_scratch.clear();
-                if cell.graphemes_utf8(grapheme_scratch).is_ok() && !grapheme_scratch.is_empty() {
-                    let bounded = truncate_utf8(grapheme_scratch, MAX_GRAPHEME_BYTES);
-                    let mut chars = bounded.chars();
-                    match (chars.next(), chars.next()) {
-                        (None, _) => CellContent::Empty,
-                        (Some(only), None) => CellContent::Char(only),
-                        (Some(_), Some(_)) => CellContent::Grapheme(bounded),
-                    }
-                } else {
-                    let cp = raw.codepoint().unwrap_or(0);
-                    char::from_u32(cp)
-                        .filter(|_| cp != 0)
-                        .map_or(CellContent::Empty, CellContent::Char)
-                }
-            }
-            CellContentTag::BgColorPalette => {
-                if let Ok(PaletteIndex(idx)) = raw.bg_color_palette() {
-                    style.bg = Color::Indexed(idx);
-                }
-                CellContent::Empty
-            }
-            CellContentTag::BgColorRgb => {
-                if let Ok(RgbColor { r, g, b }) = raw.bg_color_rgb() {
-                    style.bg = Color::Rgb(r, g, b);
-                }
-                CellContent::Empty
-            }
-        };
 
-        cells.push(Cell {
-            content,
-            width,
-            style,
-        });
-        col_x = col_x.saturating_add(1);
+            let width = match raw.wide().unwrap_or(CellWide::Narrow) {
+                CellWide::Narrow => CellWidth::Normal,
+                CellWide::Wide => CellWidth::Wide,
+                CellWide::SpacerTail => CellWidth::SpacerTail,
+                CellWide::SpacerHead => CellWidth::SpacerHead,
+            };
+            let content = match tag {
+                CellContentTag::Codepoint => unreachable!(),
+                CellContentTag::CodepointGrapheme => {
+                    grapheme_scratch.clear();
+                    if cell.graphemes_utf8(grapheme_scratch).is_ok() && !grapheme_scratch.is_empty()
+                    {
+                        let bounded = truncate_utf8(grapheme_scratch, MAX_GRAPHEME_BYTES);
+                        let mut chars = bounded.chars();
+                        match (chars.next(), chars.next()) {
+                            (None, _) => CellContent::Empty,
+                            (Some(only), None) => CellContent::Char(only),
+                            (Some(_), Some(_)) => CellContent::Grapheme(bounded),
+                        }
+                    } else {
+                        let cp = raw.codepoint().unwrap_or(0);
+                        char::from_u32(cp)
+                            .filter(|_| cp != 0)
+                            .map_or(CellContent::Empty, CellContent::Char)
+                    }
+                }
+                CellContentTag::BgColorPalette => {
+                    if let Ok(PaletteIndex(idx)) = raw.bg_color_palette() {
+                        style.bg = Color::Indexed(idx);
+                    }
+                    CellContent::Empty
+                }
+                CellContentTag::BgColorRgb => {
+                    if let Ok(RgbColor { r, g, b }) = raw.bg_color_rgb() {
+                        style.bg = Color::Rgb(r, g, b);
+                    }
+                    CellContent::Empty
+                }
+            };
+
+            cells.push(Cell {
+                content,
+                width,
+                style,
+            });
+            col_x = col_x.saturating_add(1);
+        }
     }
 
     while cells.len() < target {
         cells.push(Cell::blank());
     }
     cells.truncate(target);
-
-    Ok(GridRow {
-        flags: RowFlags(flags_bits),
-        cells,
-    })
+    Ok(found_link)
 }
 
 fn read_cell_hyperlink_uri(

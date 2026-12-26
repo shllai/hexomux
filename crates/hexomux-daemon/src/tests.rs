@@ -1,17 +1,23 @@
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hexomux_proto::{
     connect_unix_stream, Capabilities, CellAttrs, CellContent, CellWidth, ClipboardTarget, Color,
-    CursorShape, ErrorCode, FramedConn, GridRow, Incarnation, KeyCode, KeyEventKind, Message,
-    Modifiers, MouseButton, MouseEventKind, MouseTrackingMode, ProgressState, ScreenKind,
-    ScrollbackAnchor, SubscribeFlags, SubscriptionPriority, TerminalEvent, TerminalId,
-    TerminalModes, TerminalRef, DEFAULT_MAX_FRAME_PAYLOAD_LEN, MAX_PASTE_LEN,
-    MIN_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION_V1,
+    CursorShape, ErrorCode, FragmentReassembler, Frame, FrameHeader, FramedConn, GridRow,
+    Incarnation, KeyCode, KeyEventKind, Message, Modifiers, MouseButton, MouseEventKind,
+    MouseTrackingMode, ProgressState, ScreenKind, ScrollbackAnchor, SubscribeFlags,
+    SubscriptionPriority, TerminalEvent, TerminalId, TerminalModes, TerminalRef, TerminalState,
+    DEFAULT_MAX_FRAME_PAYLOAD_LEN, FRAME_HEADER_LEN, MAX_PASTE_LEN, MIN_FRAME_PAYLOAD_LEN,
+    PROTOCOL_VERSION_V1,
 };
 
 use crate::manifest::{split_labels_from_env, Manifest, TerminalDescriptor};
+use crate::scheduler::{BackpressureConfig, OutboundStager, StagingBudget};
 use crate::server::{spawn_daemon, DaemonConfig};
 use crate::shard::ScrollbackLimits;
 use crate::vt::VtEngine;
@@ -103,7 +109,7 @@ fn vt_engine_truecolor_bce_cjk_graphemes_alt_screen_and_resize() {
     // 2. Wide CJK + ZWJ emoji grapheme cluster
     vt.feed("\r\n漢字 e\u{0301} \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}|".as_bytes())
         .unwrap();
-    let row1 = &vt.grid().rows_data[1];
+    let row1 = vt.grid().decode_row(1).unwrap();
     assert_eq!(row1.cells[0].content, CellContent::Char('漢'));
     assert_eq!(row1.cells[0].width, CellWidth::Wide);
     assert_eq!(row1.cells[1].width, CellWidth::SpacerTail);
@@ -746,10 +752,11 @@ fn vt_ordered_events_bell_osc8_osc9_4_osc52_mouse_and_focus() {
         }]
     );
     // Cells 0..5 ("Click") carry hyperlink_id == 1; cell 6 ("p") has 0
-    for c in 0..5 {
-        assert_eq!(vt.grid().rows_data[0].cells[c].style.hyperlink_id, 1);
+    let row0 = vt.grid().decode_row(0).unwrap();
+    for cell in row0.cells.iter().take(5) {
+        assert_eq!(cell.style.hyperlink_id, 1);
     }
-    assert_eq!(vt.grid().rows_data[0].cells[6].style.hyperlink_id, 0);
+    assert_eq!(row0.cells[6].style.hyperlink_id, 0);
 
     // Scroll that hyperlinked line into scrollback and verify scrollback preserves hyperlink_id
     // when include_hyperlinks = true and strips it to 0 when include_hyperlinks = false!
@@ -1568,6 +1575,461 @@ fn daemon_uds_resync_no_replay_and_capability_downgrade_matrix() {
     drop(owner);
     drop(partial_obs);
     drop(quiet_obs);
+    daemon.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn staging_budget_enforces_per_client_and_total_bounds_and_releases_on_drop() {
+    let cfg = BackpressureConfig {
+        per_client_staging_limit_bytes: 64 * 1024,
+        total_staging_limit_bytes: 100 * 1024,
+        ..BackpressureConfig::default()
+    };
+    let budget = Arc::new(StagingBudget::new(&cfg));
+    let c1 = Arc::new(AtomicUsize::new(0));
+    let c2 = Arc::new(AtomicUsize::new(0));
+
+    let l1 = budget.try_acquire(&c1, 48 * 1024).unwrap();
+    assert_eq!(l1.bytes(), 48 * 1024);
+    // Exceeds per-client 64 KiB cap -> rejected without mutating counters
+    assert!(budget.try_acquire(&c1, 20 * 1024).is_none());
+    assert_eq!(budget.current_total_bytes(), 48 * 1024);
+
+    // Client 2 acquires 48 KiB -> total 96 KiB <= 100 KiB
+    let l2 = budget.try_acquire(&c2, 48 * 1024).unwrap();
+    // Client 2 requesting 8 KiB more would exceed global 100 KiB cap -> rejected and rolled back
+    assert!(budget.try_acquire(&c2, 8 * 1024).is_none());
+    assert_eq!(budget.current_total_bytes(), 96 * 1024);
+
+    let snap = budget.snapshot();
+    assert_eq!(snap.peak_per_client_staging_bytes, 48 * 1024);
+    assert_eq!(snap.peak_total_staging_bytes, 96 * 1024);
+
+    // OutboundStager consumes & releases leases accurately
+    drop(l1);
+    drop(l2);
+    assert_eq!(budget.current_total_bytes(), 0);
+
+    let mut stager = OutboundStager::new(Arc::clone(&budget), Arc::clone(&c1));
+    assert!(stager.try_push(vec![0u8; 32 * 1024]).is_ok());
+    assert_eq!(stager.buffered_bytes(), 32 * 1024);
+    assert!(stager.try_push(vec![0u8; 40 * 1024]).is_err());
+    stager.consume(32 * 1024);
+    assert!(stager.is_empty());
+    assert_eq!(budget.current_total_bytes(), 0);
+}
+
+fn send_wire_msg(stream: &mut UnixStream, req_id: u32, msg: &Message) {
+    let frames = msg
+        .to_frames(req_id, DEFAULT_MAX_FRAME_PAYLOAD_LEN, req_id.max(1))
+        .unwrap();
+    for frame in frames {
+        let hdr = frame.header.encode();
+        stream.write_all(&hdr).unwrap();
+        if !frame.payload.is_empty() {
+            stream.write_all(&frame.payload).unwrap();
+        }
+    }
+    stream.flush().unwrap();
+}
+
+fn recv_wire_msg(
+    stream: &mut UnixStream,
+    reassembler: &mut FragmentReassembler,
+) -> std::io::Result<(u32, Message)> {
+    loop {
+        let mut hdr_bytes = [0u8; FRAME_HEADER_LEN];
+        stream.read_exact(&mut hdr_bytes)?;
+        let header = FrameHeader::decode(&hdr_bytes, DEFAULT_MAX_FRAME_PAYLOAD_LEN)
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        let mut payload = vec![0u8; header.payload_len as usize];
+        if !payload.is_empty() {
+            stream.read_exact(&mut payload)?;
+        }
+        let frame = Frame { header, payload };
+        if let Some(reassembled) = reassembler
+            .push(frame)
+            .map_err(|e| std::io::Error::other(e.to_string()))?
+        {
+            return Message::from_reassembled(&reassembled)
+                .map_err(|e| std::io::Error::other(e.to_string()));
+        }
+    }
+}
+
+fn connect_and_hello(sock_path: &std::path::Path, name: &str) -> (UnixStream, FragmentReassembler) {
+    let mut stream = UnixStream::connect(sock_path).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    send_wire_msg(
+        &mut stream,
+        1,
+        &Message::Hello {
+            client_min_version: PROTOCOL_VERSION_V1,
+            client_max_version: PROTOCOL_VERSION_V1,
+            capabilities: Capabilities::ALL_V1,
+            max_frame_payload_len: DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+            client_name: name.into(),
+        },
+    );
+    let mut reasm = FragmentReassembler::new();
+    let (rid, msg) = recv_wire_msg(&mut stream, &mut reasm).unwrap();
+    assert_eq!(rid, 1);
+    assert!(matches!(msg, Message::Welcome { .. }));
+    (stream, reasm)
+}
+
+#[test]
+fn stalled_reader_disconnected_cleanly_while_healthy_focused_client_stays_responsive() {
+    let dir = std::env::temp_dir().join(format!("hexomux-stall-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("hexomux.sock");
+
+    let mut cfg = DaemonConfig::new(&sock_path);
+    cfg.num_shards = 2;
+    cfg.backpressure = BackpressureConfig {
+        per_client_staging_limit_bytes: 64 * 1024,
+        total_staging_limit_bytes: 256 * 1024,
+        per_client_event_queue_limit: 64,
+        stalled_writer_timeout: Duration::from_millis(350),
+        laggard_resync_seq_gap: 16,
+        socket_send_buffer_bytes: 8 * 1024,
+    };
+
+    let daemon = spawn_daemon(cfg).unwrap();
+
+    // 1. Healthy client creates a focused interactive echo terminal + a noisy flooding terminal.
+    let (mut healthy, mut h_reasm) = connect_and_hello(&sock_path, "healthy");
+    send_wire_msg(
+        &mut healthy,
+        2,
+        &Message::TerminalCreate {
+            cols: 80,
+            rows: 24,
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "stty -echo; while IFS= read -r line; do printf 'ACK:%s\\r\\n' \"$line\"; done"
+                    .into(),
+            ],
+            cwd: Some("/tmp".into()),
+            env: vec![],
+        },
+    );
+    let (_, msg) = recv_wire_msg(&mut healthy, &mut h_reasm).unwrap();
+    let focused_ref = match msg {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => panic!("expected TerminalCreateResponse, got {other:?}"),
+    };
+
+    send_wire_msg(
+        &mut healthy,
+        3,
+        &Message::TerminalCreate {
+            cols: 80,
+            rows: 24,
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "i=0; while [ $i -lt 5000 ]; do printf 'FLOOD_%06d_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX\\r\\n' $i; i=$((i+1)); done".into(),
+            ],
+            cwd: Some("/tmp".into()),
+            env: vec![],
+        },
+    );
+    let (_, msg) = recv_wire_msg(&mut healthy, &mut h_reasm).unwrap();
+    let flood_ref = match msg {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => panic!("expected TerminalCreateResponse, got {other:?}"),
+    };
+
+    // Healthy client subscribes High to focused terminal only.
+    send_wire_msg(
+        &mut healthy,
+        4,
+        &Message::Subscribe {
+            terminal_id: focused_ref.terminal_id,
+            incarnation: Some(focused_ref.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 0,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+    );
+    // Drain SubscribeResponse + initial GridSnapshot
+    let mut got_sub = false;
+    let mut got_snap = false;
+    while !(got_sub && got_snap) {
+        let (_, m) = recv_wire_msg(&mut healthy, &mut h_reasm).unwrap();
+        match m {
+            Message::SubscribeResponse { .. } => got_sub = true,
+            Message::GridSnapshot { .. } => got_snap = true,
+            _ => {}
+        }
+    }
+
+    // 2. Stalled client connects, subscribes High to the flooding terminal, then NEVER reads again!
+    let (mut stalled, _s_reasm) = connect_and_hello(&sock_path, "stalled");
+    send_wire_msg(
+        &mut stalled,
+        2,
+        &Message::Subscribe {
+            terminal_id: flood_ref.terminal_id,
+            incarnation: Some(flood_ref.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 0,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+    );
+
+    // 3. While stalled client is choking its socket, verify healthy client gets rapid PING + focused echo!
+    let ping_t0 = Instant::now();
+    send_wire_msg(
+        &mut healthy,
+        10,
+        &Message::Ping {
+            nonce: 42,
+            timestamp_us: 1,
+        },
+    );
+    loop {
+        let (rid, m) = recv_wire_msg(&mut healthy, &mut h_reasm).unwrap();
+        if rid == 10 && matches!(m, Message::Pong { nonce: 42, .. }) {
+            break;
+        }
+    }
+    assert!(
+        ping_t0.elapsed() < Duration::from_millis(200),
+        "healthy client PING stalled: {:?}",
+        ping_t0.elapsed()
+    );
+
+    // 4. Wait past stalled_writer_timeout so server disconnects stalled reader and reclaims staging memory.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if daemon.metrics_snapshot().stalled_disconnects >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    let snap = daemon.metrics_snapshot();
+    assert!(
+        snap.stalled_disconnects >= 1,
+        "expected stalled reader disconnect, got {snap:?}"
+    );
+    assert!(
+        snap.peak_total_staging_bytes <= 256 * 1024,
+        "staging peak exceeded configured global bound: {snap:?}"
+    );
+    assert!(
+        snap.peak_per_client_staging_bytes <= 64 * 1024,
+        "per-client staging peak exceeded configured bound: {snap:?}"
+    );
+
+    drop(stalled);
+    drop(healthy);
+    // Allow writer teardown to finish releasing any final leases
+    let zero_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < zero_deadline
+        && daemon.metrics_snapshot().current_total_staging_bytes > 0
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(daemon.metrics_snapshot().current_total_staging_bytes, 0);
+
+    daemon.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idle_subscriptions_emit_zero_spurious_frames_and_paused_resync_preserves_scrollback_and_events()
+{
+    let dir = std::env::temp_dir().join(format!("hexomux-resync-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("hexomux.sock");
+
+    let mut cfg = DaemonConfig::new(&sock_path);
+    cfg.num_shards = 2;
+    cfg.backpressure.laggard_resync_seq_gap = 8;
+    let daemon = spawn_daemon(cfg).unwrap();
+
+    let (mut client, mut reasm) = connect_and_hello(&sock_path, "idle-and-resync");
+
+    // 1. Create 16 idle terminals and subscribe to all of them.
+    let mut idle_refs = Vec::new();
+    for i in 0..16u32 {
+        send_wire_msg(
+            &mut client,
+            100 + i,
+            &Message::TerminalCreate {
+                cols: 80,
+                rows: 24,
+                argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+                cwd: Some("/tmp".into()),
+                env: vec![],
+            },
+        );
+        let (_, m) = recv_wire_msg(&mut client, &mut reasm).unwrap();
+        let tref = match m {
+            Message::TerminalCreateResponse { info } => info.terminal_ref,
+            other => panic!("unexpected {other:?}"),
+        };
+        idle_refs.push(tref);
+        send_wire_msg(
+            &mut client,
+            200 + i,
+            &Message::Subscribe {
+                terminal_id: tref.terminal_id,
+                incarnation: Some(tref.incarnation),
+                priority: SubscriptionPriority::Normal,
+                max_fps: 0,
+                flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+            },
+        );
+        let mut got_r = false;
+        let mut got_s = false;
+        while !(got_r && got_s) {
+            let (_, rm) = recv_wire_msg(&mut client, &mut reasm).unwrap();
+            match rm {
+                Message::SubscribeResponse { .. } => got_r = true,
+                Message::GridSnapshot { .. } => got_s = true,
+                _ => {}
+            }
+        }
+    }
+
+    // While all 16 terminals sit idle, zero visual frames should be scheduled/sent.
+    let before = daemon.metrics_snapshot();
+    std::thread::sleep(Duration::from_millis(200));
+    let after = daemon.metrics_snapshot();
+    assert_eq!(
+        before.high_priority_frames_sent
+            + before.normal_priority_frames_sent
+            + before.low_priority_frames_sent,
+        after.high_priority_frames_sent
+            + after.normal_priority_frames_sent
+            + after.low_priority_frames_sent,
+        "idle daemon must emit zero spurious grid frames"
+    );
+
+    // 2. Create a bursting terminal, subscribe Paused, let it scroll 60 lines and exit, then unpause.
+    //    Ordered TerminalStateChanged (Exited) MUST arrive, scrollback MUST be preserved (>=30),
+    //    and unpausing MUST deliver an atomic GRID_SNAPSHOT with the final line!
+    send_wire_msg(
+        &mut client,
+        500,
+        &Message::TerminalCreate {
+            cols: 80,
+            rows: 24,
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "sleep 0.15; i=1; while [ $i -le 60 ]; do printf 'LINE_%03d\\r\\n' $i; i=$((i+1)); done; printf 'FINAL_DONE\\r\\n'".into(),
+            ],
+            cwd: Some("/tmp".into()),
+            env: vec![],
+        },
+    );
+    let (_, m) = recv_wire_msg(&mut client, &mut reasm).unwrap();
+    let burst_ref = match m {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    send_wire_msg(
+        &mut client,
+        501,
+        &Message::Subscribe {
+            terminal_id: burst_ref.terminal_id,
+            incarnation: Some(burst_ref.incarnation),
+            priority: SubscriptionPriority::Paused,
+            max_fps: 0,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+    );
+
+    // Wait for ordered TerminalStateChanged(Exited) even while visually Paused!
+    let mut saw_exited = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_exited && Instant::now() < deadline {
+        let (_, rm) = recv_wire_msg(&mut client, &mut reasm).unwrap();
+        if let Message::TerminalStateChanged {
+            terminal_ref,
+            state: TerminalState::Exited {
+                exit_code: Some(0), ..
+            },
+        } = rm
+        {
+            if terminal_ref == burst_ref {
+                saw_exited = true;
+            }
+        }
+    }
+    assert!(
+        saw_exited,
+        "ordered TerminalStateChanged(Exited) must be preserved while visual updates are paused"
+    );
+
+    // Unpause -> must receive atomic GRID_SNAPSHOT with scrollback_lines >= 30 and FINAL_DONE visible!
+    send_wire_msg(
+        &mut client,
+        502,
+        &Message::SetPriority {
+            terminal_id: burst_ref.terminal_id,
+            priority: SubscriptionPriority::Normal,
+            max_fps: 0,
+        },
+    );
+    let mut got_resync_snap = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !got_resync_snap && Instant::now() < deadline {
+        let (_, rm) = recv_wire_msg(&mut client, &mut reasm).unwrap();
+        if let Message::GridSnapshot {
+            terminal_ref,
+            scrollback_lines,
+            rows_data,
+            ..
+        } = rm
+        {
+            if terminal_ref == burst_ref {
+                assert!(
+                    scrollback_lines >= 30,
+                    "scrollback must be preserved across paused visual coalescing, got {scrollback_lines}"
+                );
+                let text: String = rows_data
+                    .iter()
+                    .map(|row| {
+                        row.cells
+                            .iter()
+                            .map(|c| match &c.content {
+                                CellContent::Char(ch) => *ch,
+                                _ => ' ',
+                            })
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(
+                    text.contains("FINAL_DONE"),
+                    "resynced snapshot missing FINAL_DONE: {text}"
+                );
+                got_resync_snap = true;
+            }
+        }
+    }
+    assert!(
+        got_resync_snap,
+        "expected atomic resync snapshot on unpause"
+    );
+
+    drop(client);
     daemon.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }

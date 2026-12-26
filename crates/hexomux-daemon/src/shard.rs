@@ -1,23 +1,25 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use hexomux_proto::{
     ErrorCode, Incarnation, KeyCode, KeyEventKind, Message, Modifiers, MouseButton, MouseEventKind,
-    ScrollbackAnchor, SignalKind, TerminalEvent, TerminalId, TerminalInfo, TerminalRef,
-    TerminalState, MAX_PASTE_LEN,
+    ScrollbackAnchor, SignalKind, SubscriptionPriority, TerminalEvent, TerminalId, TerminalInfo,
+    TerminalRef, TerminalState, MAX_PASTE_LEN,
 };
 use pty_process::{OwnedReadPty, OwnedWritePty, Size};
 use rustix::process::{kill_process, kill_process_group, Pid, Signal};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::LocalSet;
 
 use crate::manifest::TerminalDescriptor;
+use crate::scheduler::{ActiveBgTracker, ClientInbox};
 use crate::vt::{
     CanonicalGrid, VtEngine, DEFAULT_MAX_SCROLLBACK_BYTES, DEFAULT_MAX_SCROLLBACK_LINES,
 };
@@ -72,14 +74,34 @@ struct TerminalMeta {
     title: String,
 }
 
-/// Thread-safe handle to a terminal's latest published canonical grid, metadata, and command channel.
+/// Atomic snapshot of a terminal's latest published canonical grid and matching incarnation.
+#[derive(Clone)]
+pub struct PublishedGrid {
+    pub incarnation: Incarnation,
+    pub grid: Arc<CanonicalGrid>,
+}
+
+struct SubRegistration {
+    inbox: Weak<ClientInbox>,
+    priority: SubscriptionPriority,
+    effective_max_fps: u16,
+    explicit_fps: bool,
+}
+
+/// Thread-safe handle to a terminal's latest published canonical grid, metadata, per-terminal
+/// subscriber index, and command channel.
 pub struct TerminalHandle {
     pub terminal_id: TerminalId,
     pub created_at_ms: u64,
     meta: RwLock<TerminalMeta>,
-    grid: RwLock<Arc<CanonicalGrid>>,
-    grid_tx: watch::Sender<u64>,
-    grid_wake: Arc<Notify>,
+    published: RwLock<PublishedGrid>,
+    subscribers: Mutex<HashMap<u64, SubRegistration>>,
+    active_high_subs: AtomicU32,
+    active_bg_subs: AtomicU32,
+    max_bg_fps: AtomicU16,
+    has_explicit_bg_fps: AtomicBool,
+    grid_stale: AtomicBool,
+    active_bg: Arc<ActiveBgTracker>,
     state_tx: watch::Sender<(Incarnation, TerminalState)>,
     event_tx: broadcast::Sender<SequencedTerminalEvent>,
     cmd_tx: mpsc::Sender<TerminalCmd>,
@@ -114,12 +136,25 @@ impl TerminalHandle {
         (meta.incarnation, meta.state)
     }
 
-    pub fn grid_snapshot(&self) -> Arc<CanonicalGrid> {
-        Arc::clone(&self.grid.read().unwrap_or_else(|e| e.into_inner()))
+    pub fn published_grid(&self) -> PublishedGrid {
+        self.published
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
-    pub fn subscribe_grid(&self) -> watch::Receiver<u64> {
-        self.grid_tx.subscribe()
+    pub fn grid_snapshot(&self) -> Arc<CanonicalGrid> {
+        Arc::clone(
+            &self
+                .published
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .grid,
+        )
+    }
+
+    pub fn is_grid_stale(&self) -> bool {
+        self.grid_stale.load(Ordering::Acquire)
     }
 
     pub fn subscribe_state(&self) -> watch::Receiver<(Incarnation, TerminalState)> {
@@ -162,7 +197,102 @@ impl TerminalHandle {
         })
     }
 
-    fn publish_grid(&self, grid: Arc<CanonicalGrid>, generation: u64) {
+    /// Register or update a client's per-terminal subscriber index entry.
+    pub fn register_subscriber_inbox(
+        &self,
+        client_id: u64,
+        inbox: Weak<ClientInbox>,
+        priority: SubscriptionPriority,
+        effective_max_fps: u16,
+        explicit_fps: bool,
+    ) {
+        let mut guard = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            client_id,
+            SubRegistration {
+                inbox,
+                priority,
+                effective_max_fps,
+                explicit_fps,
+            },
+        );
+        self.recompute_sub_stats_locked(&mut guard);
+    }
+
+    /// Update an existing subscriber's priority & FPS cap in the per-terminal index.
+    pub fn update_subscriber_priority(
+        &self,
+        client_id: u64,
+        priority: SubscriptionPriority,
+        effective_max_fps: u16,
+        explicit_fps: Option<bool>,
+    ) {
+        let mut guard = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reg) = guard.get_mut(&client_id) {
+            reg.priority = priority;
+            reg.effective_max_fps = effective_max_fps;
+            if let Some(exp) = explicit_fps {
+                reg.explicit_fps = exp;
+            }
+        }
+        self.recompute_sub_stats_locked(&mut guard);
+    }
+
+    /// Remove a client from this terminal's subscriber index.
+    pub fn unregister_subscriber_inbox(&self, client_id: u64) {
+        let mut guard = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&client_id);
+        self.recompute_sub_stats_locked(&mut guard);
+    }
+
+    fn recompute_sub_stats_locked(&self, guard: &mut HashMap<u64, SubRegistration>) {
+        guard.retain(|_, reg| reg.inbox.strong_count() > 0);
+        let mut high = 0u32;
+        let mut bg = 0u32;
+        let mut max_fps = 0u16;
+        let mut any_explicit = false;
+        for reg in guard.values() {
+            match reg.priority {
+                SubscriptionPriority::High => {
+                    high = high.saturating_add(1);
+                }
+                SubscriptionPriority::Normal | SubscriptionPriority::Low => {
+                    bg = bg.saturating_add(1);
+                    max_fps = max_fps.max(reg.effective_max_fps);
+                    any_explicit |= reg.explicit_fps;
+                }
+                SubscriptionPriority::Paused => {}
+            }
+        }
+        self.active_high_subs.store(high, Ordering::Release);
+        self.active_bg_subs.store(bg, Ordering::Release);
+        self.max_bg_fps.store(max_fps, Ordering::Release);
+        self.has_explicit_bg_fps
+            .store(any_explicit, Ordering::Release);
+    }
+
+    /// Determine the VT-to-canonical-grid materialization cadence for this terminal:
+    /// - `Some(Duration::ZERO)` when any `High`-priority focused subscriber is attached (0ms delay).
+    /// - `Some(interval)` when only `Normal`/`Low` background subscribers are active (honors
+    ///   explicit client `max_fps`, or adapts smoothly via [`ActiveBgTracker`] under flood).
+    /// - `None` when paused or detached (skips cell extraction completely while keeping `vt_write`
+    ///   and scrollback 100% live).
+    fn sync_interval_for_actor(&self) -> Option<Duration> {
+        if self.active_high_subs.load(Ordering::Acquire) > 0 {
+            return Some(Duration::ZERO);
+        }
+        if self.active_bg_subs.load(Ordering::Acquire) > 0 {
+            if self.has_explicit_bg_fps.load(Ordering::Acquire) {
+                let fps = self.max_bg_fps.load(Ordering::Acquire).clamp(1, 60);
+                let ms = (1000 / u64::from(fps)).clamp(16, 100);
+                return Some(Duration::from_millis(ms));
+            }
+            return Some(self.active_bg.adaptive_bg_interval());
+        }
+        None
+    }
+
+    fn publish_grid(&self, incarnation: Incarnation, grid: Arc<CanonicalGrid>, urgent: bool) {
         {
             let mut meta = self.meta.write().unwrap_or_else(|e| e.into_inner());
             meta.cols = grid.cols;
@@ -170,11 +300,34 @@ impl TerminalHandle {
             meta.title = grid.title.clone();
         }
         {
-            let mut guard = self.grid.write().unwrap_or_else(|e| e.into_inner());
-            *guard = grid;
+            let mut guard = self.published.write().unwrap_or_else(|e| e.into_inner());
+            *guard = PublishedGrid { incarnation, grid };
         }
-        let _ = self.grid_tx.send(generation);
-        self.grid_wake.notify_waiters();
+        self.grid_stale.store(false, Ordering::Release);
+
+        // Notify ONLY clients indexed on this terminal (O(subscribers of this terminal), zero global scan).
+        let targets: Vec<Arc<ClientInbox>> = {
+            let mut guard = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::with_capacity(guard.len());
+            let mut pruned = false;
+            guard.retain(|_, reg| {
+                if let Some(inbox) = reg.inbox.upgrade() {
+                    live.push(inbox);
+                    true
+                } else {
+                    pruned = true;
+                    false
+                }
+            });
+            if pruned {
+                self.recompute_sub_stats_locked(&mut guard);
+            }
+            live
+        };
+
+        for inbox in targets {
+            inbox.mark_terminal_dirty(self.terminal_id, urgent);
+        }
     }
 
     fn publish_state(
@@ -221,6 +374,8 @@ pub enum TerminalCmd {
     },
     /// Remove a subscribed client from this terminal, releasing interactive ownership if held.
     UnregisterSubscriber { client_id: u64 },
+    /// Force immediate canonical grid materialization if deferred VT bytes are pending.
+    SyncGrid { reply: oneshot::Sender<()> },
     InputRaw {
         client_id: u64,
         expected_inc: Incarnation,
@@ -314,7 +469,7 @@ pub struct ShardPool {
     shards: Vec<mpsc::UnboundedSender<ShardMsg>>,
     threads: Vec<JoinHandle<()>>,
     state_events: broadcast::Sender<StateChangeEvent>,
-    grid_wake: Arc<Notify>,
+    active_bg: Arc<ActiveBgTracker>,
 }
 
 impl ShardPool {
@@ -328,18 +483,18 @@ impl ShardPool {
     ) -> io::Result<Self> {
         let count = num_shards.max(1);
         let (state_events, _) = broadcast::channel(512);
-        let grid_wake = Arc::new(Notify::new());
+        let active_bg = Arc::new(ActiveBgTracker::new());
         let mut shards = Vec::with_capacity(count);
         let mut threads = Vec::with_capacity(count);
 
         for idx in 0..count {
             let (tx, rx) = mpsc::unbounded_channel();
             let ev_tx = state_events.clone();
-            let wake = Arc::clone(&grid_wake);
+            let bg_tracker = Arc::clone(&active_bg);
             let handle = thread::Builder::new()
                 .name(format!("hexomux-shard-{idx}"))
                 .spawn(move || {
-                    run_shard_thread(rx, ev_tx, wake, scrollback_limits);
+                    run_shard_thread(rx, ev_tx, bg_tracker, scrollback_limits);
                 })?;
             shards.push(tx);
             threads.push(handle);
@@ -349,12 +504,12 @@ impl ShardPool {
             shards,
             threads,
             state_events,
-            grid_wake,
+            active_bg,
         })
     }
 
-    pub fn grid_wake(&self) -> Arc<Notify> {
-        Arc::clone(&self.grid_wake)
+    pub fn active_bg_tracker(&self) -> Arc<ActiveBgTracker> {
+        Arc::clone(&self.active_bg)
     }
 
     pub fn subscribe_state_events(&self) -> broadcast::Receiver<StateChangeEvent> {
@@ -433,7 +588,7 @@ impl ShardPool {
 fn run_shard_thread(
     mut rx: mpsc::UnboundedReceiver<ShardMsg>,
     state_events: broadcast::Sender<StateChangeEvent>,
-    grid_wake: Arc<Notify>,
+    active_bg: Arc<ActiveBgTracker>,
     scrollback_limits: ScrollbackLimits,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -467,7 +622,7 @@ fn run_shard_thread(
                         spec,
                         scrollback_limits,
                         state_events.clone(),
-                        Arc::clone(&grid_wake),
+                        Arc::clone(&active_bg),
                     );
                     match res {
                         Ok((handle, cmd_tx)) => {
@@ -484,7 +639,7 @@ fn run_shard_thread(
                         desc,
                         scrollback_limits,
                         state_events.clone(),
-                        Arc::clone(&grid_wake),
+                        Arc::clone(&active_bg),
                     );
                     match res {
                         Ok((handle, cmd_tx)) => {
@@ -589,7 +744,7 @@ fn create_live_actor(
     spec: SpawnSpec,
     scrollback_limits: ScrollbackLimits,
     state_events: broadcast::Sender<StateChangeEvent>,
-    grid_wake: Arc<Notify>,
+    active_bg: Arc<ActiveBgTracker>,
 ) -> Result<(Arc<TerminalHandle>, mpsc::Sender<TerminalCmd>), (ErrorCode, String)> {
     let vt = VtEngine::with_scrollback_limits(
         spec.cols,
@@ -601,7 +756,6 @@ fn create_live_actor(
     let (read_pty, write_pty, child) = spawn_child_process(&spec)?;
 
     let initial_grid = Arc::new(vt.grid().clone());
-    let (grid_tx, _) = watch::channel(1u64);
     let (state_tx, _) = watch::channel((incarnation, TerminalState::Running));
     let (event_tx, _) = broadcast::channel(1024);
     let (cmd_tx, cmd_rx) = mpsc::channel(128);
@@ -616,9 +770,17 @@ fn create_live_actor(
             rows: spec.rows,
             title: initial_grid.title.clone(),
         }),
-        grid: RwLock::new(initial_grid),
-        grid_tx,
-        grid_wake,
+        published: RwLock::new(PublishedGrid {
+            incarnation,
+            grid: initial_grid,
+        }),
+        subscribers: Mutex::new(HashMap::new()),
+        active_high_subs: AtomicU32::new(0),
+        active_bg_subs: AtomicU32::new(0),
+        max_bg_fps: AtomicU16::new(0),
+        has_explicit_bg_fps: AtomicBool::new(false),
+        grid_stale: AtomicBool::new(false),
+        active_bg,
         state_tx,
         event_tx,
         cmd_tx: cmd_tx.clone(),
@@ -647,7 +809,7 @@ fn create_restorable_actor(
     desc: TerminalDescriptor,
     scrollback_limits: ScrollbackLimits,
     state_events: broadcast::Sender<StateChangeEvent>,
-    grid_wake: Arc<Notify>,
+    active_bg: Arc<ActiveBgTracker>,
 ) -> Result<(Arc<TerminalHandle>, mpsc::Sender<TerminalCmd>), (ErrorCode, String)> {
     let vt = VtEngine::with_scrollback_limits(
         desc.cols,
@@ -663,7 +825,6 @@ fn create_restorable_actor(
     };
 
     let initial_grid = Arc::new(vt.grid().clone());
-    let (grid_tx, _) = watch::channel(1u64);
     let (state_tx, _) = watch::channel((incarnation, state));
     let (event_tx, _) = broadcast::channel(1024);
     let (cmd_tx, cmd_rx) = mpsc::channel(128);
@@ -678,9 +839,17 @@ fn create_restorable_actor(
             rows: desc.rows,
             title: initial_grid.title.clone(),
         }),
-        grid: RwLock::new(initial_grid),
-        grid_tx,
-        grid_wake,
+        published: RwLock::new(PublishedGrid {
+            incarnation,
+            grid: initial_grid,
+        }),
+        subscribers: Mutex::new(HashMap::new()),
+        active_high_subs: AtomicU32::new(0),
+        active_bg_subs: AtomicU32::new(0),
+        max_bg_fps: AtomicU16::new(0),
+        has_explicit_bg_fps: AtomicBool::new(false),
+        grid_stale: AtomicBool::new(false),
+        active_bg,
         state_tx,
         event_tx,
         cmd_tx: cmd_tx.clone(),
@@ -776,10 +945,15 @@ async fn terminal_actor(
     };
     let mut read_buf = vec![0u8; 16 * 1024];
     let mut write_queue = WriteQueue::new();
-    let mut publish_gen = 1u64;
     let mut event_seq = 0u64;
     let mut pty_eof = read_pty.is_none();
     let mut sync_deadline: Option<tokio::time::Instant> = None;
+    let mut coalesce_deadline: Option<tokio::time::Instant> = None;
+    let mut vt_dirty = false;
+    let mut last_bg_epoch = u64::MAX;
+    let mut last_sync_at = tokio::time::Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(tokio::time::Instant::now);
     let mut interactive_owner: Option<u64> = None;
     let mut observers: HashSet<u64> = HashSet::new();
 
@@ -834,6 +1008,21 @@ async fn terminal_actor(
                             }
                         }
                         observers.remove(&client_id);
+                    }
+                    TerminalCmd::SyncGrid { reply } => {
+                        if vt_dirty && !vt.is_sync_held() {
+                            flush_vt_grid(
+                                &mut vt,
+                                incarnation,
+                                &handle,
+                                &mut event_seq,
+                                &mut vt_dirty,
+                                &mut last_sync_at,
+                                &mut coalesce_deadline,
+                                false,
+                            );
+                        }
+                        let _ = reply.send(());
                     }
                     TerminalCmd::InputRaw { client_id, expected_inc, bytes, reply } => {
                         if let Err(e) = check_input_dispatch(
@@ -1006,10 +1195,12 @@ async fn terminal_actor(
                         }
                         match vt.resize(cols, rows, cell_width_px, cell_height_px) {
                             Ok((changed, events)) => {
+                                vt_dirty = false;
+                                coalesce_deadline = None;
+                                last_sync_at = tokio::time::Instant::now();
                                 handle.emit_events(incarnation, &mut event_seq, events);
                                 if changed {
-                                    publish_gen = publish_gen.saturating_add(1);
-                                    handle.publish_grid(Arc::new(vt.grid().clone()), publish_gen);
+                                    handle.publish_grid(incarnation, Arc::new(vt.grid().clone()), true);
                                 }
                                 let _ = reply.send(Ok(()));
                             }
@@ -1042,6 +1233,8 @@ async fn terminal_actor(
                         }
                         write_queue.clear();
                         sync_deadline = None;
+                        coalesce_deadline = None;
+                        vt_dirty = false;
 
                         let new_vt = match VtEngine::with_scrollback_limits(
                             spec.cols,
@@ -1065,9 +1258,9 @@ async fn terminal_actor(
                                 write_pty = Some(new_write);
                                 child = Some(new_child);
                                 pty_eof = false;
+                                last_sync_at = tokio::time::Instant::now();
 
-                                publish_gen = publish_gen.saturating_add(1);
-                                handle.publish_grid(Arc::new(vt.grid().clone()), publish_gen);
+                                handle.publish_grid(incarnation, Arc::new(vt.grid().clone()), true);
                                 handle.publish_state(incarnation, state, &state_events);
                                 let _ = reply.send(Ok(handle.info()));
                             }
@@ -1123,23 +1316,38 @@ async fn terminal_actor(
                             if let Ok((changed, events)) = vt.force_flush() {
                                 handle.emit_events(incarnation, &mut event_seq, events);
                                 if changed {
-                                    publish_gen = publish_gen.saturating_add(1);
-                                    handle.publish_grid(Arc::new(vt.grid().clone()), publish_gen);
+                                    handle.publish_grid(incarnation, Arc::new(vt.grid().clone()), false);
                                 }
                             }
                             sync_deadline = None;
+                            vt_dirty = false;
+                            coalesce_deadline = None;
+                        } else if vt_dirty {
+                            flush_vt_grid(
+                                &mut vt,
+                                incarnation,
+                                &handle,
+                                &mut event_seq,
+                                &mut vt_dirty,
+                                &mut last_sync_at,
+                                &mut coalesce_deadline,
+                                false,
+                            );
                         }
                     }
                     Ok(n) => {
                         process_vt_bytes(
                             &mut vt,
+                            incarnation,
                             &read_buf[..n],
                             &mut write_queue,
                             &handle,
-                            incarnation,
                             &mut event_seq,
-                            &mut publish_gen,
+                            &mut vt_dirty,
+                            &mut last_bg_epoch,
+                            &mut last_sync_at,
                             &mut sync_deadline,
+                            &mut coalesce_deadline,
                         );
                     }
                     Err(err) if is_pty_eof_error(&err) => {
@@ -1148,11 +1356,23 @@ async fn terminal_actor(
                             if let Ok((changed, events)) = vt.force_flush() {
                                 handle.emit_events(incarnation, &mut event_seq, events);
                                 if changed {
-                                    publish_gen = publish_gen.saturating_add(1);
-                                    handle.publish_grid(Arc::new(vt.grid().clone()), publish_gen);
+                                    handle.publish_grid(incarnation, Arc::new(vt.grid().clone()), false);
                                 }
                             }
                             sync_deadline = None;
+                            vt_dirty = false;
+                            coalesce_deadline = None;
+                        } else if vt_dirty {
+                            flush_vt_grid(
+                                &mut vt,
+                                incarnation,
+                                &handle,
+                                &mut event_seq,
+                                &mut vt_dirty,
+                                &mut last_sync_at,
+                                &mut coalesce_deadline,
+                                false,
+                            );
                         }
                     }
                     Err(_) => {
@@ -1161,7 +1381,26 @@ async fn terminal_actor(
                 }
             }
 
-            // 4. Synchronized output (DEC mode 2026) safety flush timer
+            // 4. Coalesced background grid materialization timer (never armed when idle or High-priority)
+            _ = async {
+                tokio::time::sleep_until(coalesce_deadline.expect("guarded by is_some")).await;
+            }, if coalesce_deadline.is_some() => {
+                coalesce_deadline = None;
+                if vt_dirty && !vt.is_sync_held() && handle.sync_interval_for_actor().is_some() {
+                    flush_vt_grid(
+                        &mut vt,
+                        incarnation,
+                        &handle,
+                        &mut event_seq,
+                        &mut vt_dirty,
+                        &mut last_sync_at,
+                        &mut coalesce_deadline,
+                        false,
+                    );
+                }
+            }
+
+            // 5. Synchronized output (DEC mode 2026) safety flush timer
             _ = async {
                 tokio::time::sleep_until(sync_deadline.expect("guarded by is_some")).await;
             }, if sync_deadline.is_some() => {
@@ -1170,14 +1409,17 @@ async fn terminal_actor(
                     if let Ok((changed, events)) = vt.force_flush() {
                         handle.emit_events(incarnation, &mut event_seq, events);
                         if changed {
-                            publish_gen = publish_gen.saturating_add(1);
-                            handle.publish_grid(Arc::new(vt.grid().clone()), publish_gen);
+                            let grid = Arc::new(vt.grid().clone());
+                            let urgent = grid.frame_seq == grid.snapshot_seq;
+                            handle.publish_grid(incarnation, grid, urgent);
                         }
                     }
+                    vt_dirty = false;
+                    last_sync_at = tokio::time::Instant::now();
                 }
             }
 
-            // 5. Reap child exit, drain remaining buffered PTY output, then transition to Exited
+            // 6. Reap child exit, drain remaining buffered PTY output, then transition to Exited
             wait_res = async {
                 let c = child.as_mut().expect("guarded by has_child");
                 c.wait().await
@@ -1201,23 +1443,38 @@ async fn terminal_actor(
                             &mut rp,
                             &mut read_buf,
                             &mut vt,
+                            incarnation,
                             &mut write_queue,
                             &handle,
-                            incarnation,
                             &mut event_seq,
-                            &mut publish_gen,
+                            &mut vt_dirty,
+                            &mut last_bg_epoch,
+                            &mut last_sync_at,
                             &mut sync_deadline,
+                            &mut coalesce_deadline,
                         ).await;
                     }
                     if vt.is_sync_held() {
                         if let Ok((changed, events)) = vt.force_flush() {
                             handle.emit_events(incarnation, &mut event_seq, events);
                             if changed {
-                                publish_gen = publish_gen.saturating_add(1);
-                                handle.publish_grid(Arc::new(vt.grid().clone()), publish_gen);
+                                handle.publish_grid(incarnation, Arc::new(vt.grid().clone()), false);
                             }
                         }
                         sync_deadline = None;
+                        vt_dirty = false;
+                        coalesce_deadline = None;
+                    } else if vt_dirty {
+                        flush_vt_grid(
+                            &mut vt,
+                            incarnation,
+                            &handle,
+                            &mut event_seq,
+                            &mut vt_dirty,
+                            &mut last_sync_at,
+                            &mut coalesce_deadline,
+                            false,
+                        );
                     }
                 }
 
@@ -1231,38 +1488,111 @@ async fn terminal_actor(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn flush_vt_grid(
+    vt: &mut VtEngine,
+    incarnation: Incarnation,
+    handle: &TerminalHandle,
+    event_seq: &mut u64,
+    vt_dirty: &mut bool,
+    last_sync_at: &mut tokio::time::Instant,
+    coalesce_deadline: &mut Option<tokio::time::Instant>,
+    force_snapshot: bool,
+) {
+    *vt_dirty = false;
+    *coalesce_deadline = None;
+    *last_sync_at = tokio::time::Instant::now();
+    if let Ok((changed, events)) = vt.sync_grid_now(force_snapshot) {
+        // Emit ordered one-shot events (e.g. HyperlinkDefine) BEFORE publishing grid updates.
+        handle.emit_events(incarnation, event_seq, events);
+        if changed {
+            let grid = Arc::new(vt.grid().clone());
+            let urgent = force_snapshot || grid.frame_seq == grid.snapshot_seq;
+            handle.publish_grid(incarnation, grid, urgent);
+        } else {
+            handle.grid_stale.store(false, Ordering::Release);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_vt_bytes(
     vt: &mut VtEngine,
+    incarnation: Incarnation,
     bytes: &[u8],
     write_queue: &mut WriteQueue,
     handle: &TerminalHandle,
-    incarnation: Incarnation,
     event_seq: &mut u64,
-    publish_gen: &mut u64,
+    vt_dirty: &mut bool,
+    last_bg_epoch: &mut u64,
+    last_sync_at: &mut tokio::time::Instant,
     sync_deadline: &mut Option<tokio::time::Instant>,
+    coalesce_deadline: &mut Option<tokio::time::Instant>,
 ) {
-    match vt.feed(bytes) {
-        Ok(step) => {
-            for reply in step.pty_replies {
-                let _ = write_queue.push(reply);
+    let step = vt.feed_bytes(bytes);
+    for reply in step.pty_replies {
+        let _ = write_queue.push(reply);
+    }
+    // Emit ordered one-shot events immediately even if visual updates are coalesced or paused!
+    handle.emit_events(incarnation, event_seq, step.events);
+    *vt_dirty = true;
+    handle.grid_stale.store(true, Ordering::Release);
+
+    if step.sync_held {
+        *coalesce_deadline = None;
+        if sync_deadline.is_none() {
+            *sync_deadline = Some(tokio::time::Instant::now() + SYNC_OUTPUT_HOLD_TIMEOUT);
+        }
+        return;
+    }
+
+    *sync_deadline = None;
+    match handle.sync_interval_for_actor() {
+        Some(Duration::ZERO) => {
+            // Focused / High-priority subscriber: materialize & publish with 0ms delay!
+            flush_vt_grid(
+                vt,
+                incarnation,
+                handle,
+                event_seq,
+                vt_dirty,
+                last_sync_at,
+                coalesce_deadline,
+                false,
+            );
+        }
+        Some(interval) => {
+            // Report background terminal activity once per 150ms epoch for adaptive fairness.
+            let ep = handle.active_bg.current_epoch();
+            if ep != *last_bg_epoch {
+                *last_bg_epoch = ep;
+                handle.active_bg.record_active(ep);
             }
-            // Emit ordered one-shot events before publishing grid updates so HyperlinkDefine
-            // enters the event channel ahead of grid frames referencing the new hyperlink_id.
-            handle.emit_events(incarnation, event_seq, step.events);
-            if step.sync_held {
-                if sync_deadline.is_none() {
-                    *sync_deadline = Some(tokio::time::Instant::now() + SYNC_OUTPUT_HOLD_TIMEOUT);
+            if coalesce_deadline.is_none() {
+                let now = tokio::time::Instant::now();
+                let elapsed = now.saturating_duration_since(*last_sync_at);
+                if elapsed >= interval.saturating_mul(2) {
+                    // Idle -> active burst transition (e.g. TUI paint or resize border): coalesce
+                    // for 2ms so multi-chunk PTY writes publish atomically as one complete frame.
+                    *coalesce_deadline = Some(now + Duration::from_millis(2));
+                } else if elapsed >= interval {
+                    flush_vt_grid(
+                        vt,
+                        incarnation,
+                        handle,
+                        event_seq,
+                        vt_dirty,
+                        last_sync_at,
+                        coalesce_deadline,
+                        false,
+                    );
+                } else {
+                    *coalesce_deadline = Some(*last_sync_at + interval);
                 }
-            } else {
-                *sync_deadline = None;
-            }
-            if step.grid_changed {
-                *publish_gen = publish_gen.saturating_add(1);
-                handle.publish_grid(Arc::new(vt.grid().clone()), *publish_gen);
             }
         }
-        Err(_) => {
-            // Keep terminal alive even if VT extraction encounters an unexpected error.
+        None => {
+            // Paused or detached terminal: preserve VT state & scrollback while skipping cell extraction.
+            *coalesce_deadline = None;
         }
     }
 }
@@ -1272,12 +1602,15 @@ async fn drain_remaining_pty(
     read_pty: &mut OwnedReadPty,
     read_buf: &mut [u8],
     vt: &mut VtEngine,
+    incarnation: Incarnation,
     write_queue: &mut WriteQueue,
     handle: &TerminalHandle,
-    incarnation: Incarnation,
     event_seq: &mut u64,
-    publish_gen: &mut u64,
+    vt_dirty: &mut bool,
+    last_bg_epoch: &mut u64,
+    last_sync_at: &mut tokio::time::Instant,
     sync_deadline: &mut Option<tokio::time::Instant>,
+    coalesce_deadline: &mut Option<tokio::time::Instant>,
 ) {
     let deadline = tokio::time::Instant::now() + POST_EXIT_DRAIN_TIMEOUT;
     loop {
@@ -1291,13 +1624,16 @@ async fn drain_remaining_pty(
             Ok(Ok(n)) => {
                 process_vt_bytes(
                     vt,
+                    incarnation,
                     &read_buf[..n],
                     write_queue,
                     handle,
-                    incarnation,
                     event_seq,
-                    publish_gen,
+                    vt_dirty,
+                    last_bg_epoch,
+                    last_sync_at,
                     sync_deadline,
+                    coalesce_deadline,
                 );
             }
             Ok(Err(_)) | Err(_) => break,

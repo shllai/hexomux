@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use hexomux_proto::{
     bind_unix_listener, validate_grid_dims, Capabilities, ErrorCode, FragmentReassembler, Frame,
     FrameHeader, Incarnation, Message, ProtocolError, SubscribeFlags, SubscriptionPriority,
-    TerminalId, TerminalInfo, TerminalModes, TerminalRef, TerminalState, WaitStatus,
+    TerminalId, TerminalInfo, TerminalRef, TerminalState, WaitStatus,
     DEFAULT_MAX_FRAME_PAYLOAD_LEN, FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD_LEN, MAX_PASTE_LEN,
     MIN_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION_V1,
 };
@@ -18,6 +18,10 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, Notify};
 
 use crate::manifest::{split_labels_from_env, Manifest, TerminalDescriptor};
+use crate::scheduler::{
+    downgrade_grid_message, BackpressureConfig, ClientInbox, ClientSub, OutboundStager,
+    SchedulerMetricsSnapshot, StagingBudget,
+};
 use crate::shard::{
     ScrollbackLimits, SequencedTerminalEvent, ShardPool, SpawnSpec, StateChangeEvent, TerminalCmd,
     TerminalHandle,
@@ -35,6 +39,8 @@ pub struct DaemonConfig {
     pub default_fps: u16,
     pub num_shards: usize,
     pub scrollback_limits: ScrollbackLimits,
+    pub backpressure: BackpressureConfig,
+    pub metrics_path: Option<PathBuf>,
 }
 
 impl DaemonConfig {
@@ -49,6 +55,8 @@ impl DaemonConfig {
             default_fps: 60,
             num_shards: default_shards,
             scrollback_limits: ScrollbackLimits::default(),
+            backpressure: BackpressureConfig::default(),
+            metrics_path: None,
         }
     }
 }
@@ -57,9 +65,12 @@ struct DaemonState {
     terminals: RwLock<HashMap<TerminalId, Arc<TerminalHandle>>>,
     manifest: Mutex<Manifest>,
     manifest_path: Option<PathBuf>,
+    metrics_path: Option<PathBuf>,
     shards: ShardPool,
     max_frame_payload_len: u32,
     default_fps: u16,
+    backpressure: BackpressureConfig,
+    budget: Arc<StagingBudget>,
     server_instance_id: u64,
     next_client_id: AtomicU64,
     shutdown: AtomicBool,
@@ -77,6 +88,23 @@ impl DaemonState {
             })?;
         }
         Ok(())
+    }
+
+    fn write_metrics_atomic(&self) {
+        let Some(ref path) = self.metrics_path else {
+            return;
+        };
+        let snap = self.budget.snapshot();
+        let Ok(json) = serde_json::to_vec_pretty(&snap) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
     }
 
     fn get_terminal(&self, tid: TerminalId) -> Option<Arc<TerminalHandle>> {
@@ -105,6 +133,12 @@ pub struct DaemonHandle {
 impl DaemonHandle {
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
+    }
+
+    /// Return a point-in-time snapshot of scheduler queue peaks, staging memory, coalescing,
+    /// laggard resyncs, and stalled-reader disconnects.
+    pub fn metrics_snapshot(&self) -> SchedulerMetricsSnapshot {
+        self.state.budget.snapshot()
     }
 
     /// Gracefully stop the daemon, terminate and reap all children, preserve manifest, and unlink socket.
@@ -221,15 +255,20 @@ async fn init_daemon(
         initial_terminals.insert(desc.id(), handle);
     }
 
+    let budget = Arc::new(StagingBudget::new(&config.backpressure));
+
     let state = Arc::new(DaemonState {
         terminals: RwLock::new(initial_terminals),
         manifest: Mutex::new(manifest),
         manifest_path: config.manifest_path,
+        metrics_path: config.metrics_path,
         shards,
         max_frame_payload_len: config
             .max_frame_payload_len
             .clamp(MIN_FRAME_PAYLOAD_LEN, MAX_FRAME_PAYLOAD_LEN),
         default_fps: config.default_fps.max(1),
+        backpressure: config.backpressure,
+        budget,
         server_instance_id,
         next_client_id: AtomicU64::new(1),
         shutdown: AtomicBool::new(false),
@@ -246,6 +285,7 @@ async fn serve_until_shutdown(
     install_signals: bool,
 ) {
     let mut client_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut metrics_sig_task: Option<tokio::task::JoinHandle<()>> = None;
 
     if install_signals {
         let sig_state = Arc::clone(&state);
@@ -254,6 +294,25 @@ async fn serve_until_shutdown(
             sig_state.shutdown.store(true, Ordering::SeqCst);
             sig_state.shutdown_notify.notify_waiters();
         });
+
+        #[cfg(unix)]
+        if state.metrics_path.is_some() {
+            let m_state = Arc::clone(&state);
+            metrics_sig_task = Some(tokio::spawn(async move {
+                if let Ok(mut sigusr1) =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())
+                {
+                    loop {
+                        tokio::select! {
+                            _ = m_state.shutdown_notify.notified() => break,
+                            _ = sigusr1.recv() => {
+                                m_state.write_metrics_atomic();
+                            }
+                        }
+                    }
+                }
+            }));
+        }
     }
 
     loop {
@@ -288,6 +347,9 @@ async fn serve_until_shutdown(
     }
 
     drop(listener);
+    if let Some(t) = metrics_sig_task {
+        t.abort();
+    }
     for task in client_tasks {
         task.abort();
     }
@@ -295,6 +357,7 @@ async fn serve_until_shutdown(
 }
 
 async fn cleanup_daemon(state: Arc<DaemonState>, sock_path: &Path) {
+    state.write_metrics_atomic();
     // Gracefully terminate and reap all running child processes while leaving manifest intact on disk.
     let handles: Vec<Arc<TerminalHandle>> = {
         let guard = state.terminals.read().unwrap_or_else(|e| e.into_inner());
@@ -365,11 +428,7 @@ async fn read_frame_async(
     Ok(Frame { header, payload })
 }
 
-async fn write_frame_async(
-    writer: &mut OwnedWriteHalf,
-    frame: &Frame,
-    max_frame_payload: u32,
-) -> Result<(), ProtocolError> {
+fn encode_frame_bytes(frame: &Frame, max_frame_payload: u32) -> Result<Vec<u8>, ProtocolError> {
     let effective_max = max_frame_payload.min(MAX_FRAME_PAYLOAD_LEN);
     if frame.header.payload_len > effective_max {
         return Err(ProtocolError::FrameTooLarge {
@@ -378,11 +437,10 @@ async fn write_frame_async(
         });
     }
     let hdr = frame.header.encode();
-    writer.write_all(&hdr).await?;
-    if !frame.payload.is_empty() {
-        writer.write_all(&frame.payload).await?;
-    }
-    Ok(())
+    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + frame.payload.len());
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(&frame.payload);
+    Ok(out)
 }
 
 async fn send_message_direct(
@@ -395,7 +453,8 @@ async fn send_message_direct(
     let stream_id = stream_id_gen.fetch_add(1, Ordering::Relaxed).max(1);
     let frames = msg.to_frames(request_id, max_frame_payload, stream_id)?;
     for frame in &frames {
-        write_frame_async(writer, frame, max_frame_payload).await?;
+        let bytes = encode_frame_bytes(frame, max_frame_payload)?;
+        writer.write_all(&bytes).await?;
     }
     writer.flush().await?;
     Ok(())
@@ -423,77 +482,49 @@ async fn send_handshake_error(
     .await;
 }
 
-struct ClientSub {
-    handle: Arc<TerminalHandle>,
-    incarnation: Incarnation,
-    priority: SubscriptionPriority,
-    explicit_read_only: bool,
-    max_fps: u16,
-    last_sent_seq: u64,
-    last_sent_at: Instant,
-    force_snapshot: bool,
-    last_grid_gen: u64,
-    event_task: Option<tokio::task::JoinHandle<()>>,
+/// Ordered control replies, terminal events, and immediate snapshots serialized strictly on the
+/// single per-client writer task.
+enum CtrlItem {
+    Msg(u32, Message),
+    ImmediateSnapshot(TerminalId),
 }
 
-impl Drop for ClientSub {
-    fn drop(&mut self) {
-        if let Some(task) = self.event_task.take() {
-            task.abort();
-        }
+async fn enqueue_ctrl(
+    ctrl_tx: &mpsc::Sender<CtrlItem>,
+    item: CtrlItem,
+    state: &DaemonState,
+    client_closed: &AtomicBool,
+    inbox: &ClientInbox,
+) -> bool {
+    if client_closed.load(Ordering::Relaxed) {
+        return false;
     }
-}
-
-/// Apply clean capability-downgrade masking to outbound grid frames so clients that did not
-/// negotiate `CAP_EVENTS_HYPERLINKS`, `CAP_KITTY_KEYBOARD`, or `CAP_SYNCHRONIZED_OUTPUT` never
-/// observe unnegotiated cell hyperlink IDs or capability-gated mode flags.
-fn downgrade_grid_message(msg: &mut Message, negotiated_caps: Capabilities) {
-    let allow_links = negotiated_caps.contains(Capabilities::EVENTS_HYPERLINKS);
-    let allow_kitty = negotiated_caps.contains(Capabilities::KITTY_KEYBOARD);
-    let allow_sync = negotiated_caps.contains(Capabilities::SYNCHRONIZED_OUTPUT);
-    if allow_links && allow_kitty && allow_sync {
-        return;
-    }
-    match msg {
-        Message::GridSnapshot {
-            modes, rows_data, ..
-        } => {
-            if !allow_kitty {
-                modes.0 &= !TerminalModes::KITTY_KEYBOARD_ACTIVE;
-            }
-            if !allow_sync {
-                modes.0 &= !TerminalModes::SYNCHRONIZED_OUTPUT;
-            }
-            if !allow_links {
-                for row in rows_data {
-                    for cell in &mut row.cells {
-                        cell.style.hyperlink_id = 0;
-                    }
-                }
-            }
+    let res = tokio::time::timeout(
+        state.backpressure.stalled_writer_timeout,
+        ctrl_tx.send(item),
+    )
+    .await;
+    match res {
+        Ok(Ok(())) => {
+            let depth = ctrl_tx.max_capacity().saturating_sub(ctrl_tx.capacity());
+            state.budget.record_ctrl_queue_len(depth);
+            true
         }
-        Message::GridUpdate {
-            modes, dirty_rows, ..
-        } => {
-            if !allow_kitty {
-                modes.0 &= !TerminalModes::KITTY_KEYBOARD_ACTIVE;
-            }
-            if !allow_sync {
-                modes.0 &= !TerminalModes::SYNCHRONIZED_OUTPUT;
-            }
-            if !allow_links {
-                for dr in dirty_rows {
-                    for cell in &mut dr.row.cells {
-                        cell.style.hyperlink_id = 0;
-                    }
-                }
-            }
+        Ok(Err(_)) => false,
+        Err(_) => {
+            state.budget.record_stalled_disconnect();
+            client_closed.store(true, Ordering::SeqCst);
+            inbox.wake();
+            false
         }
-        _ => {}
     }
 }
 
 async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
+    let sndbuf = state.backpressure.socket_send_buffer_bytes;
+    if sndbuf > 0 {
+        let _ = rustix::net::sockopt::set_socket_send_buffer_size(&stream, sndbuf);
+    }
     let (mut reader, mut writer) = stream.into_split();
 
     // 1. Handshake: expect unfragmented v1 HELLO within 5 seconds
@@ -630,17 +661,21 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
         return;
     }
 
-    // 2. Active session: separate high-priority control writer & subscription grid streamer
+    // 2. Active session: bounded ordered control/event queue + per-terminal indexed dirty inbox
     let client_id = state.next_client_id.fetch_add(1, Ordering::Relaxed);
-    let (ctrl_tx, ctrl_rx) = mpsc::channel::<(u32, Message)>(256);
-    let subs: Arc<Mutex<HashMap<TerminalId, ClientSub>>> = Arc::new(Mutex::new(HashMap::new()));
-    let wake_writer = Arc::new(Notify::new());
+    let queue_cap = state.backpressure.per_client_event_queue_limit.max(16);
+    let (ctrl_tx, ctrl_rx) = mpsc::channel::<CtrlItem>(queue_cap);
+    let inbox = Arc::new(ClientInbox::new(client_id, Arc::clone(&state.budget)));
     let client_closed = Arc::new(AtomicBool::new(false));
 
-    // Forward global TerminalStateChanged broadcasts to this client's control queue
+    // Forward global TerminalStateChanged broadcasts to this client's bounded ordered queue.
+    // Visual coalescing NEVER drops ordered lifecycle events; if a stalled reader overflows its
+    // bounded ordered queue, disconnect that reader cleanly without affecting healthy siblings.
     let mut state_ev_rx = state.shards.subscribe_state_events();
     let ev_ctrl_tx = ctrl_tx.clone();
     let ev_closed = Arc::clone(&client_closed);
+    let ev_inbox = Arc::clone(&inbox);
+    let ev_budget = Arc::clone(&state.budget);
     let ev_task = tokio::spawn(async move {
         loop {
             match state_ev_rx.recv().await {
@@ -651,13 +686,27 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
                     if ev_closed.load(Ordering::Relaxed) {
                         break;
                     }
-                    let _ = ev_ctrl_tx.try_send((
+                    match ev_ctrl_tx.try_send(CtrlItem::Msg(
                         0,
                         Message::TerminalStateChanged {
                             terminal_ref,
                             state: new_state,
                         },
-                    ));
+                    )) {
+                        Ok(()) => {
+                            let depth = ev_ctrl_tx
+                                .max_capacity()
+                                .saturating_sub(ev_ctrl_tx.capacity());
+                            ev_budget.record_ctrl_queue_len(depth);
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            ev_budget.record_stalled_disconnect();
+                            ev_closed.store(true, Ordering::SeqCst);
+                            ev_inbox.wake();
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -666,8 +715,7 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
     });
 
     // Spawn outbound writer task
-    let w_subs = Arc::clone(&subs);
-    let w_wake = Arc::clone(&wake_writer);
+    let w_inbox = Arc::clone(&inbox);
     let w_closed = Arc::clone(&client_closed);
     let w_state = Arc::clone(&state);
     let w_stream_id = Arc::clone(&stream_id_gen);
@@ -675,8 +723,7 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
         writer_loop(
             writer,
             ctrl_rx,
-            w_subs,
-            w_wake,
+            w_inbox,
             w_state,
             negotiated_caps,
             negotiated_max_frame,
@@ -689,23 +736,31 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
     // Inbound reader loop
     let mut in_reassembler = FragmentReassembler::new();
     while !state.shutdown.load(Ordering::Relaxed) && !client_closed.load(Ordering::Relaxed) {
-        let frame = match read_frame_async(&mut reader, negotiated_max_frame).await {
+        let frame = match tokio::select! {
+            res = read_frame_async(&mut reader, negotiated_max_frame) => res,
+            _ = state.shutdown_notify.notified() => break,
+        } {
             Ok(f) => f,
             Err(ProtocolError::Io(_)) => {
                 // Client disconnected cleanly or abruptly; leave all running terminals alive!
                 break;
             }
             Err(err) => {
-                let _ = ctrl_tx
-                    .send((
+                let _ = enqueue_ctrl(
+                    &ctrl_tx,
+                    CtrlItem::Msg(
                         0,
                         Message::Error {
                             code: ErrorCode::InvalidFrame,
                             terminal_ref: None,
                             message: err.to_string(),
                         },
-                    ))
-                    .await;
+                    ),
+                    &state,
+                    &client_closed,
+                    &inbox,
+                )
+                .await;
                 break;
             }
         };
@@ -719,6 +774,9 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
                 ErrorCode::CapabilityNotNegotiated,
                 None,
                 "fragmented wire frames require CAP_FRAGMENTATION, which was not negotiated".into(),
+                &state,
+                &client_closed,
+                &inbox,
             )
             .await;
             continue;
@@ -728,16 +786,21 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
             Ok(Some(r)) => r,
             Ok(None) => continue,
             Err(err) => {
-                let _ = ctrl_tx
-                    .send((
+                let _ = enqueue_ctrl(
+                    &ctrl_tx,
+                    CtrlItem::Msg(
                         0,
                         Message::Error {
                             code: ErrorCode::InvalidFrame,
                             terminal_ref: None,
                             message: err.to_string(),
                         },
-                    ))
-                    .await;
+                    ),
+                    &state,
+                    &client_closed,
+                    &inbox,
+                )
+                .await;
                 break;
             }
         };
@@ -745,16 +808,21 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
         let (request_id, msg) = match Message::from_reassembled(&reassembled) {
             Ok(pair) => pair,
             Err(err) => {
-                let _ = ctrl_tx
-                    .send((
+                let _ = enqueue_ctrl(
+                    &ctrl_tx,
+                    CtrlItem::Msg(
                         reassembled.request_id,
                         Message::Error {
                             code: ErrorCode::InvalidFrame,
                             terminal_ref: None,
                             message: err.to_string(),
                         },
-                    ))
-                    .await;
+                    ),
+                    &state,
+                    &client_closed,
+                    &inbox,
+                )
+                .await;
                 break;
             }
         };
@@ -765,23 +833,17 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
             msg,
             negotiated_caps,
             &state,
-            &subs,
-            &wake_writer,
+            &inbox,
             &ctrl_tx,
             &client_closed,
         )
         .await;
     }
 
-    // Release interactive ownership & observer registrations on disconnect (clean or abrupt)
-    let subscribed_handles: Vec<Arc<TerminalHandle>> = {
-        let mut guard = subs.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .drain()
-            .map(|(_, sub)| Arc::clone(&sub.handle))
-            .collect()
-    };
+    // Release per-terminal subscriber index entries & interactive ownership on disconnect
+    let subscribed_handles = inbox.drain_all();
     for handle in subscribed_handles {
+        handle.unregister_subscriber_inbox(client_id);
         let _ = handle
             .send_cmd(TerminalCmd::UnregisterSubscriber { client_id })
             .await;
@@ -790,16 +852,228 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
     ev_task.abort();
     drop(ctrl_tx);
     client_closed.store(true, Ordering::SeqCst);
-    wake_writer.notify_one();
+    inbox.wake();
     let _ = writer_task.await;
+}
+
+enum FlushOutcome {
+    Drained,
+    WouldBlock,
+    Disconnected,
+}
+
+fn try_flush_nonblocking(writer: &OwnedWriteHalf, stager: &mut OutboundStager) -> FlushOutcome {
+    while let Some(slice) = stager.front_slice() {
+        match writer.try_write(slice) {
+            Ok(0) => return FlushOutcome::Disconnected,
+            Ok(n) => stager.consume(n),
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return FlushOutcome::WouldBlock;
+            }
+            Err(_) => return FlushOutcome::Disconnected,
+        }
+    }
+    FlushOutcome::Drained
+}
+
+async fn wait_and_flush_once(
+    writer: &OwnedWriteHalf,
+    stager: &mut OutboundStager,
+    stall_since: &mut Option<Instant>,
+    stall_timeout: Duration,
+    state: &DaemonState,
+) -> Result<(), ()> {
+    let started = *stall_since.get_or_insert_with(Instant::now);
+    let elapsed = started.elapsed();
+    if elapsed >= stall_timeout {
+        state.budget.record_stalled_disconnect();
+        return Err(());
+    }
+    let remaining = stall_timeout - elapsed;
+    tokio::select! {
+        _ = state.shutdown_notify.notified() => Err(()),
+        res = tokio::time::timeout(remaining, writer.writable()) => {
+            match res {
+                Ok(Ok(())) => {
+                    let before = stager.buffered_bytes();
+                    match try_flush_nonblocking(writer, stager) {
+                        FlushOutcome::Drained => {
+                            *stall_since = None;
+                            Ok(())
+                        }
+                        FlushOutcome::WouldBlock => {
+                            if stager.buffered_bytes() < before {
+                                *stall_since = None;
+                            }
+                            Ok(())
+                        }
+                        FlushOutcome::Disconnected => Err(()),
+                    }
+                }
+                Ok(Err(_)) => Err(()),
+                Err(_) => {
+                    state.budget.record_stalled_disconnect();
+                    Err(())
+                }
+            }
+        }
+    }
+}
+
+/// Stage `bytes` into `stager` under per-client + global memory bounds, flushing the socket (up to
+/// `stall_timeout`) if staging memory is currently full.
+async fn stage_bytes_bounded(
+    mut bytes: Vec<u8>,
+    writer: &OwnedWriteHalf,
+    stager: &mut OutboundStager,
+    stall_since: &mut Option<Instant>,
+    stall_timeout: Duration,
+    state: &DaemonState,
+) -> Result<(), ()> {
+    loop {
+        match stager.try_push(bytes) {
+            Ok(()) => return Ok(()),
+            Err(returned) => {
+                bytes = returned;
+                if bytes.len() > state.budget.per_client_limit() {
+                    // Single frame exceeds configured per-client staging cap.
+                    return Err(());
+                }
+                if !stager.is_empty() {
+                    match try_flush_nonblocking(writer, stager) {
+                        FlushOutcome::Drained => {
+                            *stall_since = None;
+                            continue;
+                        }
+                        FlushOutcome::WouldBlock => {
+                            wait_and_flush_once(writer, stager, stall_since, stall_timeout, state)
+                                .await?;
+                        }
+                        FlushOutcome::Disconnected => return Err(()),
+                    }
+                } else {
+                    // Global staging ceiling reached due to other clients; wait briefly bounded by stall_timeout.
+                    let started = *stall_since.get_or_insert_with(Instant::now);
+                    if started.elapsed() >= stall_timeout {
+                        state.budget.record_stalled_disconnect();
+                        return Err(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+        }
+    }
+}
+
+/// Push pre-encoded wire frames into `stager` (if single-frame) or `pending_fragments` so control
+/// replies and `High`-priority updates can interleave between fragments.
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_frames_for_write(
+    request_id: u32,
+    frames: Vec<Frame>,
+    writer: &OwnedWriteHalf,
+    stager: &mut OutboundStager,
+    pending_fragments: &mut VecDeque<Frame>,
+    max_frame_payload: u32,
+    allow_fragmentation: bool,
+    stream_id_gen: &AtomicU32,
+    stall_since: &mut Option<Instant>,
+    stall_timeout: Duration,
+    state: &DaemonState,
+    flush_immediately: bool,
+) -> Result<(), ()> {
+    if frames.len() > 1 && !allow_fragmentation {
+        let err = Message::Error {
+            code: ErrorCode::LimitExceeded,
+            terminal_ref: None,
+            message: format!(
+                "message requires fragmentation ({} frames) but CAP_FRAGMENTATION was not negotiated",
+                frames.len()
+            ),
+        };
+        let sid = stream_id_gen.fetch_add(1, Ordering::Relaxed).max(1);
+        if let Ok(err_frames) = err.to_frames(request_id, max_frame_payload, sid) {
+            for ef in &err_frames {
+                if let Ok(bytes) = encode_frame_bytes(ef, max_frame_payload) {
+                    stage_bytes_bounded(bytes, writer, stager, stall_since, stall_timeout, state)
+                        .await?;
+                }
+            }
+        }
+    } else if frames.len() == 1 {
+        if let Ok(bytes) = encode_frame_bytes(&frames[0], max_frame_payload) {
+            stage_bytes_bounded(bytes, writer, stager, stall_since, stall_timeout, state).await?;
+        }
+    } else {
+        // Stage first fragment immediately and queue remaining fragments for interleaved draining.
+        let mut iter = frames.into_iter();
+        if let Some(first) = iter.next() {
+            if let Ok(bytes) = encode_frame_bytes(&first, max_frame_payload) {
+                stage_bytes_bounded(bytes, writer, stager, stall_since, stall_timeout, state)
+                    .await?;
+            }
+        }
+        pending_fragments.extend(iter);
+    }
+
+    if flush_immediately || stager.buffered_bytes() >= 4096 {
+        match try_flush_nonblocking(writer, stager) {
+            FlushOutcome::Drained => {
+                *stall_since = None;
+            }
+            FlushOutcome::WouldBlock => {
+                let _ = stall_since.get_or_insert_with(Instant::now);
+            }
+            FlushOutcome::Disconnected => return Err(()),
+        }
+    }
+    Ok(())
+}
+
+/// Encode `msg` into wire frames and push either directly into `stager` (if single-frame) or into
+/// `pending_fragments` so control replies and `High`-priority updates can interleave between fragments.
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_message_for_write(
+    request_id: u32,
+    msg: &Message,
+    writer: &OwnedWriteHalf,
+    stager: &mut OutboundStager,
+    pending_fragments: &mut VecDeque<Frame>,
+    max_frame_payload: u32,
+    allow_fragmentation: bool,
+    stream_id_gen: &AtomicU32,
+    stall_since: &mut Option<Instant>,
+    stall_timeout: Duration,
+    state: &DaemonState,
+    flush_immediately: bool,
+) -> Result<(), ()> {
+    let stream_id = stream_id_gen.fetch_add(1, Ordering::Relaxed).max(1);
+    let frames = match msg.to_frames(request_id, max_frame_payload, stream_id) {
+        Ok(f) => f,
+        Err(_) => return Ok(()),
+    };
+    enqueue_frames_for_write(
+        request_id,
+        frames,
+        writer,
+        stager,
+        pending_fragments,
+        max_frame_payload,
+        allow_fragmentation,
+        stream_id_gen,
+        stall_since,
+        stall_timeout,
+        state,
+        flush_immediately,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn writer_loop(
-    mut writer: OwnedWriteHalf,
-    mut ctrl_rx: mpsc::Receiver<(u32, Message)>,
-    subs: Arc<Mutex<HashMap<TerminalId, ClientSub>>>,
-    wake_writer: Arc<Notify>,
+    writer: OwnedWriteHalf,
+    mut ctrl_rx: mpsc::Receiver<CtrlItem>,
+    inbox: Arc<ClientInbox>,
     state: Arc<DaemonState>,
     negotiated_caps: Capabilities,
     max_frame_payload: u32,
@@ -807,130 +1081,62 @@ async fn writer_loop(
     client_closed: Arc<AtomicBool>,
 ) {
     let allow_fragmentation = negotiated_caps.contains(Capabilities::FRAGMENTATION);
-    let grid_wake = state.shards.grid_wake();
+    let stall_timeout = state.backpressure.stalled_writer_timeout;
+    let laggard_seq_gap = state.backpressure.laggard_resync_seq_gap;
+    let mut stager = OutboundStager::new(Arc::clone(&state.budget), inbox.client_staging_bytes());
+    let mut pending_fragments: VecDeque<Frame> = VecDeque::new();
+    let mut stall_since: Option<Instant> = None;
 
     while !state.shutdown.load(Ordering::Relaxed) && !client_closed.load(Ordering::Relaxed) {
-        // 1. Always drain high-priority control replies first
-        while let Ok((req_id, msg)) = ctrl_rx.try_recv() {
-            if send_message_interleaved(
-                &mut writer,
-                req_id,
-                &msg,
-                &mut ctrl_rx,
-                max_frame_payload,
-                allow_fragmentation,
-                &stream_id_gen,
-            )
-            .await
-            .is_err()
-            {
-                client_closed.store(true, Ordering::SeqCst);
-                return;
-            }
-        }
-
-        // 2. Collect due subscribed grid frames ordered by priority (High -> Normal -> Low)
-        let now = Instant::now();
-        let mut due_frames: Vec<(
-            SubscriptionPriority,
-            TerminalId,
-            u64,
-            Incarnation,
-            u64,
-            Message,
-        )> = Vec::new();
-        let mut next_wake = Duration::from_millis(8);
-
-        {
-            let subs_guard = subs.lock().unwrap_or_else(|e| e.into_inner());
-            for (&tid, sub) in subs_guard.iter() {
-                if sub.priority == SubscriptionPriority::Paused {
-                    continue;
-                }
-                let eff_fps = if sub.max_fps == 0 {
-                    state.default_fps
-                } else {
-                    sub.max_fps
-                }
-                .max(1);
-                let min_interval = Duration::from_millis((1000 / u64::from(eff_fps)).max(1));
-
-                let cur_ref = sub.handle.current_ref();
-                let inc_changed = cur_ref.incarnation != sub.incarnation;
-                let force_snap = sub.force_snapshot || inc_changed;
-
-                let grid = sub.handle.grid_snapshot();
-                let base_seq = if force_snap { 0 } else { sub.last_sent_seq };
-                if !force_snap && grid.frame_seq == sub.last_sent_seq {
-                    continue;
-                }
-
-                // Mandatory atomic snapshots (resize, alt-screen switch, respawn) bypass FPS pacing
-                // so updated dimensions propagate immediately to all viewers.
-                let urgent_snap = force_snap || base_seq == 0 || base_seq < grid.snapshot_seq;
-                let elapsed = now.duration_since(sub.last_sent_at);
-                if !urgent_snap && elapsed < min_interval {
-                    let wait = min_interval - elapsed;
-                    if wait < next_wake {
-                        next_wake = wait;
+        // 1. Always drain ordered high-priority control replies, events, and explicit resync snapshots first.
+        let mut drained_ctrl = false;
+        while let Ok(item) = ctrl_rx.try_recv() {
+            drained_ctrl = true;
+            match item {
+                CtrlItem::Msg(req_id, msg) => {
+                    if enqueue_message_for_write(
+                        req_id,
+                        &msg,
+                        &writer,
+                        &mut stager,
+                        &mut pending_fragments,
+                        max_frame_payload,
+                        allow_fragmentation,
+                        &stream_id_gen,
+                        &mut stall_since,
+                        stall_timeout,
+                        &state,
+                        true,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        client_closed.store(true, Ordering::SeqCst);
+                        return;
                     }
-                    continue;
                 }
-
-                if let Some((seq, mut msg)) =
-                    grid.frame_for_subscriber(cur_ref, base_seq, force_snap)
-                {
-                    downgrade_grid_message(&mut msg, negotiated_caps);
-                    let gen = *sub.handle.subscribe_grid().borrow();
-                    due_frames.push((sub.priority, tid, seq, cur_ref.incarnation, gen, msg));
-                }
-            }
-        }
-
-        if !due_frames.is_empty() {
-            due_frames.sort_by_key(|(prio, tid, _, _, _, _)| (*prio, *tid));
-            for (_prio, tid, seq, inc, gen, msg) in due_frames {
-                if send_message_interleaved(
-                    &mut writer,
-                    0,
-                    &msg,
-                    &mut ctrl_rx,
-                    max_frame_payload,
-                    allow_fragmentation,
-                    &stream_id_gen,
-                )
-                .await
-                .is_err()
-                {
-                    client_closed.store(true, Ordering::SeqCst);
-                    return;
-                }
-
-                let mut subs_guard = subs.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(sub) = subs_guard.get_mut(&tid) {
-                    sub.incarnation = inc;
-                    sub.last_sent_seq = seq;
-                    sub.last_sent_at = Instant::now();
-                    sub.force_snapshot = false;
-                    sub.last_grid_gen = gen;
-                }
-            }
-            continue;
-        }
-
-        // 3. Sleep briefly or wake immediately on control message / grid update / subscription notify
-        tokio::select! {
-            maybe_ctrl = ctrl_rx.recv() => {
-                match maybe_ctrl {
-                    Some((req_id, msg)) => {
-                        if send_message_interleaved(
-                            &mut writer,
-                            req_id,
-                            &msg,
-                            &mut ctrl_rx,
+                CtrlItem::ImmediateSnapshot(tid) => {
+                    let sid = stream_id_gen.fetch_add(1, Ordering::Relaxed).max(1);
+                    if let Some(Ok(frames)) = inbox.take_immediate_snapshot_frames(
+                        tid,
+                        Instant::now(),
+                        negotiated_caps,
+                        max_frame_payload,
+                        sid,
+                    ) {
+                        if enqueue_frames_for_write(
+                            0,
+                            frames,
+                            &writer,
+                            &mut stager,
+                            &mut pending_fragments,
                             max_frame_payload,
                             allow_fragmentation,
                             &stream_id_gen,
+                            &mut stall_since,
+                            stall_timeout,
+                            &state,
+                            true,
                         )
                         .await
                         .is_err()
@@ -939,102 +1145,320 @@ async fn writer_loop(
                             return;
                         }
                     }
-                    None => {
+                }
+            }
+        }
+        if drained_ctrl {
+            continue;
+        }
+
+        // 2. Backpressure soft-watermark check: if socket is backed up, flush before encoding more
+        // visual grid frames so superseded dirty rows remain coalesced in O(1) memory!
+        if stager.buffered_bytes() >= stager.visual_soft_limit() {
+            match try_flush_nonblocking(&writer, &mut stager) {
+                FlushOutcome::Drained => {
+                    stall_since = None;
+                }
+                FlushOutcome::WouldBlock => {
+                    if wait_and_flush_once(
+                        &writer,
+                        &mut stager,
+                        &mut stall_since,
+                        stall_timeout,
+                        &state,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        client_closed.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    continue;
+                }
+                FlushOutcome::Disconnected => {
+                    client_closed.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+        }
+
+        // 3. If a multi-frame message is mid-flight, interleave any High-priority focused frame
+        // between fragments; otherwise stage the next fragment.
+        if !pending_fragments.is_empty() {
+            if inbox.has_high_priority_ready() {
+                let (maybe_high, _) = inbox.pop_next_due(Instant::now(), laggard_seq_gap, true);
+                if let Some(work) = maybe_high {
+                    let prio = work.priority;
+                    let sid = stream_id_gen.fetch_add(1, Ordering::Relaxed).max(1);
+                    if let Some(Ok(frames)) =
+                        work.encode_frames(negotiated_caps, max_frame_payload, sid)
+                    {
+                        state.budget.record_frame_sent(prio);
+                        for f in frames {
+                            if let Ok(bytes) = encode_frame_bytes(&f, max_frame_payload) {
+                                if stage_bytes_bounded(
+                                    bytes,
+                                    &writer,
+                                    &mut stager,
+                                    &mut stall_since,
+                                    stall_timeout,
+                                    &state,
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    client_closed.store(true, Ordering::SeqCst);
+                                    return;
+                                }
+                            }
+                        }
+                        let _ = try_flush_nonblocking(&writer, &mut stager);
+                    }
+                    continue;
+                }
+            }
+
+            if let Some(frag) = pending_fragments.pop_front() {
+                if let Ok(bytes) = encode_frame_bytes(&frag, max_frame_payload) {
+                    if stage_bytes_bounded(
+                        bytes,
+                        &writer,
+                        &mut stager,
+                        &mut stall_since,
+                        stall_timeout,
+                        &state,
+                    )
+                    .await
+                    .is_err()
+                    {
                         client_closed.store(true, Ordering::SeqCst);
                         return;
                     }
                 }
+                match try_flush_nonblocking(&writer, &mut stager) {
+                    FlushOutcome::Drained => stall_since = None,
+                    FlushOutcome::WouldBlock => {
+                        let _ = stall_since.get_or_insert_with(Instant::now);
+                    }
+                    FlushOutcome::Disconnected => {
+                        client_closed.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                continue;
             }
-            _ = wake_writer.notified() => {}
-            _ = grid_wake.notified() => {}
-            _ = tokio::time::sleep(next_wake) => {}
         }
-    }
 
-    // Drain any final queued control/error frames (e.g. InvalidFrame before closing the connection)
-    while let Ok((req_id, msg)) = ctrl_rx.try_recv() {
-        if send_message_interleaved(
-            &mut writer,
-            req_id,
-            &msg,
-            &mut ctrl_rx,
-            max_frame_payload,
-            allow_fragmentation,
-            &stream_id_gen,
-        )
-        .await
-        .is_err()
-        {
-            break;
+        // 4. Pop ONE highest-priority due visual frame (`High` > `Normal` > `Low`, round-robin per tier)
+        // so control replies and focused keystroke echoes NEVER wait behind 255 background siblings.
+        let now = Instant::now();
+        let (maybe_work, next_throttled) = inbox.pop_next_due(now, laggard_seq_gap, false);
+        if let Some(work) = maybe_work {
+            let prio = work.priority;
+            let sid = stream_id_gen.fetch_add(1, Ordering::Relaxed).max(1);
+            if let Some(Ok(frames)) = work.encode_frames(negotiated_caps, max_frame_payload, sid) {
+                state.budget.record_frame_sent(prio);
+                let flush_now = prio == SubscriptionPriority::High;
+                if enqueue_frames_for_write(
+                    0,
+                    frames,
+                    &writer,
+                    &mut stager,
+                    &mut pending_fragments,
+                    max_frame_payload,
+                    allow_fragmentation,
+                    &stream_id_gen,
+                    &mut stall_since,
+                    stall_timeout,
+                    &state,
+                    flush_now,
+                )
+                .await
+                .is_err()
+                {
+                    client_closed.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+            continue;
         }
-    }
-}
 
-/// Write a logical message to the socket, fragmenting if it exceeds `max_frame_payload` and
-/// interleaving any pending high-priority control frames between fragments.
-async fn send_message_interleaved(
-    writer: &mut OwnedWriteHalf,
-    request_id: u32,
-    msg: &Message,
-    ctrl_rx: &mut mpsc::Receiver<(u32, Message)>,
-    max_frame_payload: u32,
-    allow_fragmentation: bool,
-    stream_id_gen: &AtomicU32,
-) -> Result<(), ProtocolError> {
-    let stream_id = stream_id_gen.fetch_add(1, Ordering::Relaxed).max(1);
-    let frames = msg.to_frames(request_id, max_frame_payload, stream_id)?;
-    if frames.len() > 1 && !allow_fragmentation {
-        let err = Message::Error {
-            code: ErrorCode::LimitExceeded,
-            terminal_ref: None,
-            message: format!(
-                "message {:?} requires fragmentation ({} frames) but CAP_FRAGMENTATION was not negotiated",
-                msg.opcode(),
-                frames.len()
-            ),
+        // 5. No immediately due frames: flush any remaining staged bytes first.
+        if !stager.is_empty() {
+            match try_flush_nonblocking(&writer, &mut stager) {
+                FlushOutcome::Drained => {
+                    stall_since = None;
+                }
+                FlushOutcome::WouldBlock => {
+                    if wait_and_flush_once(
+                        &writer,
+                        &mut stager,
+                        &mut stall_since,
+                        stall_timeout,
+                        &state,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        client_closed.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    continue;
+                }
+                FlushOutcome::Disconnected => {
+                    client_closed.store(true, Ordering::SeqCst);
+                    return;
+                }
+            }
+        }
+
+        // 6. Sleep with ZERO periodic timers / ZERO global scans when idle!
+        let maybe_ctrl_item = match next_throttled {
+            None => {
+                tokio::select! {
+                    maybe_ctrl = ctrl_rx.recv() => Some(maybe_ctrl),
+                    _ = inbox.notified() => None,
+                    _ = state.shutdown_notify.notified() => return,
+                }
+            }
+            Some(deadline) => {
+                tokio::select! {
+                    maybe_ctrl = ctrl_rx.recv() => Some(maybe_ctrl),
+                    _ = inbox.notified() => None,
+                    _ = tokio::time::sleep_until(deadline.into()) => None,
+                    _ = state.shutdown_notify.notified() => return,
+                }
+            }
         };
-        let err_frames = err.to_frames(request_id, max_frame_payload, stream_id + 1)?;
-        for f in &err_frames {
-            write_frame_async(writer, f, max_frame_payload).await?;
-        }
-        writer.flush().await?;
-        return Ok(());
-    }
-
-    for (idx, frame) in frames.iter().enumerate() {
-        write_frame_async(writer, frame, max_frame_payload).await?;
-        // Interleave any queued control replies between fragments to prevent head-of-line blocking!
-        if idx + 1 < frames.len() {
-            while let Ok((c_req_id, c_msg)) = ctrl_rx.try_recv() {
-                let c_stream_id = stream_id_gen.fetch_add(1, Ordering::Relaxed).max(1);
-                let c_frames = c_msg.to_frames(c_req_id, max_frame_payload, c_stream_id)?;
-                for cf in &c_frames {
-                    write_frame_async(writer, cf, max_frame_payload).await?;
+        if let Some(maybe_ctrl) = maybe_ctrl_item {
+            let Some(item) = maybe_ctrl else {
+                client_closed.store(true, Ordering::SeqCst);
+                return;
+            };
+            match item {
+                CtrlItem::Msg(req_id, msg) => {
+                    if enqueue_message_for_write(
+                        req_id,
+                        &msg,
+                        &writer,
+                        &mut stager,
+                        &mut pending_fragments,
+                        max_frame_payload,
+                        allow_fragmentation,
+                        &stream_id_gen,
+                        &mut stall_since,
+                        stall_timeout,
+                        &state,
+                        true,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        client_closed.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                CtrlItem::ImmediateSnapshot(tid) => {
+                    let sid = stream_id_gen.fetch_add(1, Ordering::Relaxed).max(1);
+                    if let Some(Ok(frames)) = inbox.take_immediate_snapshot_frames(
+                        tid,
+                        Instant::now(),
+                        negotiated_caps,
+                        max_frame_payload,
+                        sid,
+                    ) {
+                        if enqueue_frames_for_write(
+                            0,
+                            frames,
+                            &writer,
+                            &mut stager,
+                            &mut pending_fragments,
+                            max_frame_payload,
+                            allow_fragmentation,
+                            &stream_id_gen,
+                            &mut stall_since,
+                            stall_timeout,
+                            &state,
+                            true,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            client_closed.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                    }
                 }
             }
         }
     }
-    writer.flush().await?;
-    Ok(())
+
+    // Drain any final queued control/error frames (e.g. InvalidFrame before closing the connection).
+    while let Ok(item) = ctrl_rx.try_recv() {
+        if let CtrlItem::Msg(req_id, msg) = item {
+            if enqueue_message_for_write(
+                req_id,
+                &msg,
+                &writer,
+                &mut stager,
+                &mut pending_fragments,
+                max_frame_payload,
+                allow_fragmentation,
+                &stream_id_gen,
+                &mut stall_since,
+                stall_timeout,
+                &state,
+                true,
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+        }
+    }
+    let _ = try_flush_nonblocking(&writer, &mut stager);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send_err(
-    ctrl_tx: &mpsc::Sender<(u32, Message)>,
+    ctrl_tx: &mpsc::Sender<CtrlItem>,
     request_id: u32,
     code: ErrorCode,
     terminal_ref: Option<TerminalRef>,
     message: String,
+    state: &DaemonState,
+    client_closed: &AtomicBool,
+    inbox: &ClientInbox,
 ) {
-    let _ = ctrl_tx
-        .send((
+    let _ = enqueue_ctrl(
+        ctrl_tx,
+        CtrlItem::Msg(
             request_id,
             Message::Error {
                 code,
                 terminal_ref,
                 message,
             },
-        ))
-        .await;
+        ),
+        state,
+        client_closed,
+        inbox,
+    )
+    .await;
+}
+
+async fn sync_grid_if_stale(handle: &TerminalHandle) {
+    if handle.is_grid_stale() {
+        let (tx, rx) = oneshot::channel();
+        if handle
+            .send_cmd(TerminalCmd::SyncGrid { reply: tx })
+            .await
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1044,9 +1468,8 @@ async fn handle_request(
     msg: Message,
     negotiated_caps: Capabilities,
     state: &Arc<DaemonState>,
-    subs: &Arc<Mutex<HashMap<TerminalId, ClientSub>>>,
-    wake_writer: &Arc<Notify>,
-    ctrl_tx: &mpsc::Sender<(u32, Message)>,
+    inbox: &Arc<ClientInbox>,
+    ctrl_tx: &mpsc::Sender<CtrlItem>,
     client_closed: &Arc<AtomicBool>,
 ) {
     // Enforce capability gating strictly per Protocol v1 Section 6
@@ -1062,6 +1485,9 @@ async fn handle_request(
                 msg.opcode(),
                 req_cap.0
             ),
+            state,
+            client_closed,
+            inbox,
         )
         .await;
         return;
@@ -1072,22 +1498,32 @@ async fn handle_request(
             nonce,
             timestamp_us,
         } => {
-            let _ = ctrl_tx
-                .send((
+            let _ = enqueue_ctrl(
+                ctrl_tx,
+                CtrlItem::Msg(
                     request_id,
                     Message::Pong {
                         nonce,
                         timestamp_us,
                     },
-                ))
-                .await;
+                ),
+                state,
+                client_closed,
+                inbox,
+            )
+            .await;
         }
 
         Message::TerminalList => {
             let terminals = state.list_terminals();
-            let _ = ctrl_tx
-                .send((request_id, Message::TerminalListResponse { terminals }))
-                .await;
+            let _ = enqueue_ctrl(
+                ctrl_tx,
+                CtrlItem::Msg(request_id, Message::TerminalListResponse { terminals }),
+                state,
+                client_closed,
+                inbox,
+            )
+            .await;
         }
 
         Message::TerminalCreate {
@@ -1104,6 +1540,9 @@ async fn handle_request(
                     ErrorCode::InvalidArgument,
                     None,
                     err.to_string(),
+                    state,
+                    client_closed,
+                    inbox,
                 )
                 .await;
                 return;
@@ -1173,7 +1612,17 @@ async fn handle_request(
                             })
                             .await;
                         let _ = c_rx.await;
-                        send_err(ctrl_tx, request_id, code, None, detail).await;
+                        send_err(
+                            ctrl_tx,
+                            request_id,
+                            code,
+                            None,
+                            detail,
+                            state,
+                            client_closed,
+                            inbox,
+                        )
+                        .await;
                         return;
                     }
 
@@ -1183,12 +1632,27 @@ async fn handle_request(
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(tid, handle);
 
-                    let _ = ctrl_tx
-                        .send((request_id, Message::TerminalCreateResponse { info }))
-                        .await;
+                    let _ = enqueue_ctrl(
+                        ctrl_tx,
+                        CtrlItem::Msg(request_id, Message::TerminalCreateResponse { info }),
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
                 }
                 Err((code, detail)) => {
-                    send_err(ctrl_tx, request_id, code, None, detail).await;
+                    send_err(
+                        ctrl_tx,
+                        request_id,
+                        code,
+                        None,
+                        detail,
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
                 }
             }
         }
@@ -1204,6 +1668,9 @@ async fn handle_request(
                     ErrorCode::TerminalNotFound,
                     Some(terminal_ref),
                     format!("terminal {} not found", terminal_ref.terminal_id.0),
+                    state,
+                    client_closed,
+                    inbox,
                 )
                 .await;
                 return;
@@ -1218,7 +1685,17 @@ async fn handle_request(
                 })
                 .await
             {
-                send_err(ctrl_tx, request_id, code, Some(terminal_ref), detail).await;
+                send_err(
+                    ctrl_tx,
+                    request_id,
+                    code,
+                    Some(terminal_ref),
+                    detail,
+                    state,
+                    client_closed,
+                    inbox,
+                )
+                .await;
                 return;
             }
 
@@ -1229,18 +1706,35 @@ async fn handle_request(
                         .write()
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&terminal_ref.terminal_id);
-                    subs.lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&terminal_ref.terminal_id);
+                    if let Some(sub_h) = inbox.remove_subscription(terminal_ref.terminal_id) {
+                        sub_h.unregister_subscriber_inbox(client_id);
+                    }
                     {
                         let mut m = state.manifest.lock().unwrap_or_else(|e| e.into_inner());
                         m.remove(terminal_ref.terminal_id.0);
                         let _ = state.save_manifest_locked(&m);
                     }
-                    let _ = ctrl_tx.send((request_id, Message::Ok)).await;
+                    let _ = enqueue_ctrl(
+                        ctrl_tx,
+                        CtrlItem::Msg(request_id, Message::Ok),
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
                 }
                 Ok(Err((code, detail))) => {
-                    send_err(ctrl_tx, request_id, code, Some(terminal_ref), detail).await;
+                    send_err(
+                        ctrl_tx,
+                        request_id,
+                        code,
+                        Some(terminal_ref),
+                        detail,
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
                 }
                 Err(_) => {
                     send_err(
@@ -1249,6 +1743,9 @@ async fn handle_request(
                         ErrorCode::Internal,
                         Some(terminal_ref),
                         "terminal actor closed unexpectedly".into(),
+                        state,
+                        client_closed,
+                        inbox,
                     )
                     .await;
                 }
@@ -1268,6 +1765,9 @@ async fn handle_request(
                     ErrorCode::TerminalNotFound,
                     Some(terminal_ref),
                     format!("terminal {} not found", terminal_ref.terminal_id.0),
+                    state,
+                    client_closed,
+                    inbox,
                 )
                 .await;
                 return;
@@ -1330,7 +1830,17 @@ async fn handle_request(
                 })
                 .await
             {
-                send_err(ctrl_tx, request_id, code, Some(terminal_ref), detail).await;
+                send_err(
+                    ctrl_tx,
+                    request_id,
+                    code,
+                    Some(terminal_ref),
+                    detail,
+                    state,
+                    client_closed,
+                    inbox,
+                )
+                .await;
                 return;
             }
 
@@ -1353,22 +1863,29 @@ async fn handle_request(
                         let _ = state.save_manifest_locked(&m);
                     }
 
-                    {
-                        let mut s_guard = subs.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(sub) = s_guard.get_mut(&terminal_ref.terminal_id) {
-                            sub.incarnation = info.terminal_ref.incarnation;
-                            sub.last_sent_seq = 0;
-                            sub.force_snapshot = true;
-                        }
-                    }
-                    wake_writer.notify_one();
+                    inbox.on_respawn(terminal_ref.terminal_id, info.terminal_ref.incarnation);
 
-                    let _ = ctrl_tx
-                        .send((request_id, Message::TerminalRespawnResponse { info }))
-                        .await;
+                    let _ = enqueue_ctrl(
+                        ctrl_tx,
+                        CtrlItem::Msg(request_id, Message::TerminalRespawnResponse { info }),
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
                 }
                 Ok(Err((code, detail))) => {
-                    send_err(ctrl_tx, request_id, code, Some(terminal_ref), detail).await;
+                    send_err(
+                        ctrl_tx,
+                        request_id,
+                        code,
+                        Some(terminal_ref),
+                        detail,
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
                 }
                 Err(_) => {
                     send_err(
@@ -1377,6 +1894,9 @@ async fn handle_request(
                         ErrorCode::Internal,
                         Some(terminal_ref),
                         "terminal actor dropped respawn reply".into(),
+                        state,
+                        client_closed,
+                        inbox,
                     )
                     .await;
                 }
@@ -1394,6 +1914,9 @@ async fn handle_request(
                     ErrorCode::TerminalNotFound,
                     Some(terminal_ref),
                     format!("terminal {} not found", terminal_ref.terminal_id.0),
+                    state,
+                    client_closed,
+                    inbox,
                 )
                 .await;
                 return;
@@ -1408,15 +1931,42 @@ async fn handle_request(
                 })
                 .await
             {
-                send_err(ctrl_tx, request_id, code, Some(terminal_ref), detail).await;
+                send_err(
+                    ctrl_tx,
+                    request_id,
+                    code,
+                    Some(terminal_ref),
+                    detail,
+                    state,
+                    client_closed,
+                    inbox,
+                )
+                .await;
                 return;
             }
             match rx.await {
                 Ok(Ok(())) => {
-                    let _ = ctrl_tx.send((request_id, Message::Ok)).await;
+                    let _ = enqueue_ctrl(
+                        ctrl_tx,
+                        CtrlItem::Msg(request_id, Message::Ok),
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
                 }
                 Ok(Err((code, detail))) => {
-                    send_err(ctrl_tx, request_id, code, Some(terminal_ref), detail).await;
+                    send_err(
+                        ctrl_tx,
+                        request_id,
+                        code,
+                        Some(terminal_ref),
+                        detail,
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
                 }
                 Err(_) => {
                     send_err(
@@ -1425,6 +1975,9 @@ async fn handle_request(
                         ErrorCode::Internal,
                         Some(terminal_ref),
                         "terminal actor dropped signal reply".into(),
+                        state,
+                        client_closed,
+                        inbox,
                     )
                     .await;
                 }
@@ -1442,6 +1995,9 @@ async fn handle_request(
                     ErrorCode::TerminalNotFound,
                     Some(terminal_ref),
                     format!("terminal {} not found", terminal_ref.terminal_id.0),
+                    state,
+                    client_closed,
+                    inbox,
                 )
                 .await;
                 return;
@@ -1458,34 +2014,47 @@ async fn handle_request(
                         "incarnation mismatch: expected {}, got {}",
                         cur_inc.0, terminal_ref.incarnation.0
                     ),
+                    state,
+                    client_closed,
+                    inbox,
                 )
                 .await;
                 return;
             }
 
             if let TerminalState::Exited { exit_code, signal } = cur_state {
-                let _ = ctrl_tx
-                    .send((
+                let _ = enqueue_ctrl(
+                    ctrl_tx,
+                    CtrlItem::Msg(
                         request_id,
                         Message::TerminalWaitResponse {
                             terminal_ref,
                             status: WaitStatus::Exited { exit_code, signal },
                         },
-                    ))
-                    .await;
+                    ),
+                    state,
+                    client_closed,
+                    inbox,
+                )
+                .await;
                 return;
             }
 
             if timeout_ms == 0 {
-                let _ = ctrl_tx
-                    .send((
+                let _ = enqueue_ctrl(
+                    ctrl_tx,
+                    CtrlItem::Msg(
                         request_id,
                         Message::TerminalWaitResponse {
                             terminal_ref,
                             status: WaitStatus::Running,
                         },
-                    ))
-                    .await;
+                    ),
+                    state,
+                    client_closed,
+                    inbox,
+                )
+                .await;
                 return;
             }
 
@@ -1540,7 +2109,7 @@ async fn handle_request(
                         },
                     }
                 };
-                let _ = reply_tx.send((request_id, response)).await;
+                let _ = reply_tx.send(CtrlItem::Msg(request_id, response)).await;
             });
         }
 
@@ -1558,6 +2127,9 @@ async fn handle_request(
                     ErrorCode::InvalidArgument,
                     None,
                     err.to_string(),
+                    state,
+                    client_closed,
+                    inbox,
                 )
                 .await;
                 return;
@@ -1569,6 +2141,9 @@ async fn handle_request(
                     ErrorCode::TerminalNotFound,
                     None,
                     format!("terminal {} not found", terminal_id.0),
+                    state,
+                    client_closed,
+                    inbox,
                 )
                 .await;
                 return;
@@ -1585,6 +2160,9 @@ async fn handle_request(
                             "incarnation mismatch: current is {}, requested {}",
                             tref.incarnation.0, req_inc.0
                         ),
+                        state,
+                        client_closed,
+                        inbox,
                     )
                     .await;
                     return;
@@ -1602,7 +2180,17 @@ async fn handle_request(
                 })
                 .await
             {
-                send_err(ctrl_tx, request_id, code, Some(tref), detail).await;
+                send_err(
+                    ctrl_tx,
+                    request_id,
+                    code,
+                    Some(tref),
+                    detail,
+                    state,
+                    client_closed,
+                    inbox,
+                )
+                .await;
                 return;
             }
             let granted_owner = own_rx.await.unwrap_or(false);
@@ -1617,15 +2205,18 @@ async fn handle_request(
             } else {
                 max_fps
             };
-            let grid = handle.grid_snapshot();
-            let initial_snap = if flags.requests_snapshot() {
-                let mut snap = grid.snapshot_message(tref);
-                downgrade_grid_message(&mut snap, negotiated_caps);
-                Some((grid.frame_seq, snap))
-            } else {
-                None
-            };
-            let gen = *handle.subscribe_grid().borrow();
+
+            // Index subscription directly on this terminal (zero global scans!)
+            handle.register_subscriber_inbox(
+                client_id,
+                Arc::downgrade(inbox),
+                effective_priority,
+                effective_fps,
+                max_fps > 0,
+            );
+
+            // Ensure any deferred VT output accumulated while detached/paused is materialized.
+            sync_grid_if_stale(&handle).await;
 
             // Subscribe to the separate ordered one-shot event channel BEFORE sending
             // SubscribeResponse so no post-subscribe events are missed and zero historical
@@ -1634,6 +2225,8 @@ async fn handle_request(
                 let mut ev_rx = handle.subscribe_events();
                 let ev_tx = ctrl_tx.clone();
                 let ev_closed = Arc::clone(client_closed);
+                let ev_budget = Arc::clone(&state.budget);
+                let ev_inbox = Arc::clone(inbox);
                 Some(tokio::spawn(async move {
                     loop {
                         match ev_rx.recv().await {
@@ -1649,19 +2242,26 @@ async fn handle_request(
                                 if !req_cap.is_empty() && !negotiated_caps.contains(req_cap) {
                                     continue;
                                 }
-                                if ev_tx
-                                    .send((
-                                        0,
-                                        Message::TerminalEvent {
-                                            terminal_ref,
-                                            event_seq,
-                                            event,
-                                        },
-                                    ))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
+                                match ev_tx.try_send(CtrlItem::Msg(
+                                    0,
+                                    Message::TerminalEvent {
+                                        terminal_ref,
+                                        event_seq,
+                                        event,
+                                    },
+                                )) {
+                                    Ok(()) => {
+                                        let depth =
+                                            ev_tx.max_capacity().saturating_sub(ev_tx.capacity());
+                                        ev_budget.record_ctrl_queue_len(depth);
+                                    }
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        ev_budget.record_stalled_disconnect();
+                                        ev_closed.store(true, Ordering::SeqCst);
+                                        ev_inbox.wake();
+                                        break;
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1673,54 +2273,70 @@ async fn handle_request(
                 None
             };
 
-            {
-                let mut s_guard = subs.lock().unwrap_or_else(|e| e.into_inner());
-                s_guard.insert(
-                    terminal_id,
-                    ClientSub {
-                        handle: Arc::clone(&handle),
-                        incarnation: tref.incarnation,
-                        priority: effective_priority,
-                        explicit_read_only,
-                        max_fps: effective_fps,
-                        last_sent_seq: initial_snap.as_ref().map_or(0, |(seq, _)| *seq),
-                        last_sent_at: Instant::now(),
-                        force_snapshot: initial_snap.is_none(),
-                        last_grid_gen: gen,
-                        event_task,
-                    },
-                );
-            }
+            let requests_snap = flags.requests_snapshot();
+            inbox.upsert_subscription(
+                terminal_id,
+                ClientSub {
+                    handle: Arc::clone(&handle),
+                    incarnation: tref.incarnation,
+                    priority: effective_priority,
+                    explicit_read_only,
+                    effective_max_fps: effective_fps,
+                    explicit_fps: max_fps > 0,
+                    last_sent_seq: 0,
+                    last_sent_at: Instant::now(),
+                    force_snapshot: !requests_snap,
+                    dirty: !requests_snap,
+                    urgent: !requests_snap,
+                    in_queue: false,
+                    echo_boost_until: None,
+                    event_task,
+                },
+            );
 
-            let _ = ctrl_tx
-                .send((
+            let _ = enqueue_ctrl(
+                ctrl_tx,
+                CtrlItem::Msg(
                     request_id,
                     Message::SubscribeResponse {
                         terminal_ref: tref,
                         priority: effective_priority,
                         effective_max_fps: effective_fps,
                     },
-                ))
+                ),
+                state,
+                client_closed,
+                inbox,
+            )
+            .await;
+            if requests_snap {
+                let _ = enqueue_ctrl(
+                    ctrl_tx,
+                    CtrlItem::ImmediateSnapshot(terminal_id),
+                    state,
+                    client_closed,
+                    inbox,
+                )
                 .await;
-            if let Some((_, snap)) = initial_snap {
-                let _ = ctrl_tx.send((0, snap)).await;
             }
-            wake_writer.notify_one();
             let _ = SubscribeFlags::NONE;
         }
 
         Message::Unsubscribe { terminal_id } => {
-            let removed = subs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&terminal_id);
-            if let Some(sub) = removed {
-                let _ = sub
-                    .handle
+            if let Some(handle) = inbox.remove_subscription(terminal_id) {
+                handle.unregister_subscriber_inbox(client_id);
+                let _ = handle
                     .send_cmd(TerminalCmd::UnregisterSubscriber { client_id })
                     .await;
             }
-            let _ = ctrl_tx.send((request_id, Message::Ok)).await;
+            let _ = enqueue_ctrl(
+                ctrl_tx,
+                CtrlItem::Msg(request_id, Message::Ok),
+                state,
+                client_closed,
+                inbox,
+            )
+            .await;
         }
 
         Message::Resync { terminal_ref, .. } => {
@@ -1731,6 +2347,9 @@ async fn handle_request(
                     ErrorCode::TerminalNotFound,
                     Some(terminal_ref),
                     format!("terminal {} not found", terminal_ref.terminal_id.0),
+                    state,
+                    client_closed,
+                    inbox,
                 )
                 .await;
                 return;
@@ -1746,28 +2365,40 @@ async fn handle_request(
                         "incarnation mismatch: expected {}, got {}",
                         cur_ref.incarnation.0, terminal_ref.incarnation.0
                     ),
+                    state,
+                    client_closed,
+                    inbox,
                 )
                 .await;
                 return;
             }
 
-            let grid = handle.grid_snapshot();
-            let seq = grid.frame_seq;
-            let mut snap = grid.snapshot_message(cur_ref);
-            downgrade_grid_message(&mut snap, negotiated_caps);
+            sync_grid_if_stale(&handle).await;
 
-            {
-                let mut s_guard = subs.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(sub) = s_guard.get_mut(&terminal_ref.terminal_id) {
-                    sub.incarnation = cur_ref.incarnation;
-                    sub.last_sent_seq = seq;
-                    sub.last_sent_at = Instant::now();
-                    sub.force_snapshot = false;
-                }
+            let _ = enqueue_ctrl(
+                ctrl_tx,
+                CtrlItem::Msg(request_id, Message::Ok),
+                state,
+                client_closed,
+                inbox,
+            )
+            .await;
+
+            if inbox.get_sub_meta(terminal_ref.terminal_id).is_some() {
+                let _ = enqueue_ctrl(
+                    ctrl_tx,
+                    CtrlItem::ImmediateSnapshot(terminal_ref.terminal_id),
+                    state,
+                    client_closed,
+                    inbox,
+                )
+                .await;
+            } else {
+                let mut snap = handle.grid_snapshot().snapshot_message(cur_ref);
+                downgrade_grid_message(&mut snap, negotiated_caps);
+                let _ = enqueue_ctrl(ctrl_tx, CtrlItem::Msg(0, snap), state, client_closed, inbox)
+                    .await;
             }
-
-            let _ = ctrl_tx.send((request_id, Message::Ok)).await;
-            let _ = ctrl_tx.send((0, snap)).await;
         }
 
         Message::SetPriority {
@@ -1775,19 +2406,16 @@ async fn handle_request(
             priority,
             max_fps,
         } => {
-            let sub_info = {
-                let s_guard = subs.lock().unwrap_or_else(|e| e.into_inner());
-                s_guard
-                    .get(&terminal_id)
-                    .map(|sub| (Arc::clone(&sub.handle), sub.explicit_read_only))
-            };
-            let Some((handle, explicit_read_only)) = sub_info else {
+            let Some((handle, explicit_read_only, _)) = inbox.get_sub_meta(terminal_id) else {
                 send_err(
                     ctrl_tx,
                     request_id,
                     ErrorCode::TerminalNotFound,
                     None,
                     format!("not subscribed to terminal {}", terminal_id.0),
+                    state,
+                    client_closed,
+                    inbox,
                 )
                 .await;
                 return;
@@ -1809,59 +2437,80 @@ async fn handle_request(
                 priority
             };
 
-            {
-                let mut s_guard = subs.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(sub) = s_guard.get_mut(&terminal_id) {
-                    let was_paused = sub.priority == SubscriptionPriority::Paused;
-                    sub.priority = effective_priority;
-                    if max_fps > 0 {
-                        sub.max_fps = max_fps;
-                    }
-                    if was_paused && effective_priority != SubscriptionPriority::Paused {
-                        sub.force_snapshot = true;
-                    }
+            if let Some(eff_fps) = inbox.update_priority(terminal_id, effective_priority, max_fps) {
+                let explicit = if max_fps > 0 { Some(true) } else { None };
+                handle.update_subscriber_priority(client_id, effective_priority, eff_fps, explicit);
+                if effective_priority != SubscriptionPriority::Paused {
+                    sync_grid_if_stale(&handle).await;
                 }
             }
-            wake_writer.notify_one();
-            let _ = ctrl_tx.send((request_id, Message::Ok)).await;
+            let _ = enqueue_ctrl(
+                ctrl_tx,
+                CtrlItem::Msg(request_id, Message::Ok),
+                state,
+                client_closed,
+                inbox,
+            )
+            .await;
         }
 
         Message::InputRaw {
             terminal_ref,
             bytes,
         } => {
-            dispatch_input_cmd(request_id, terminal_ref, state, ctrl_tx, |reply| {
-                TerminalCmd::InputRaw {
+            inbox.boost_focused_input(terminal_ref.terminal_id);
+            dispatch_input_cmd(
+                request_id,
+                terminal_ref,
+                state,
+                ctrl_tx,
+                client_closed,
+                inbox,
+                |reply| TerminalCmd::InputRaw {
                     client_id,
                     expected_inc: terminal_ref.incarnation,
                     bytes,
                     reply,
-                }
-            })
+                },
+            )
             .await;
         }
 
         Message::InputText { terminal_ref, text } => {
-            dispatch_input_cmd(request_id, terminal_ref, state, ctrl_tx, |reply| {
-                TerminalCmd::InputRaw {
+            inbox.boost_focused_input(terminal_ref.terminal_id);
+            dispatch_input_cmd(
+                request_id,
+                terminal_ref,
+                state,
+                ctrl_tx,
+                client_closed,
+                inbox,
+                |reply| TerminalCmd::InputRaw {
                     client_id,
                     expected_inc: terminal_ref.incarnation,
                     bytes: text.into_bytes(),
                     reply,
-                }
-            })
+                },
+            )
             .await;
         }
 
         Message::InputPaste { terminal_ref, data } => {
-            dispatch_input_cmd(request_id, terminal_ref, state, ctrl_tx, |reply| {
-                TerminalCmd::InputPaste {
+            inbox.boost_focused_input(terminal_ref.terminal_id);
+            dispatch_input_cmd(
+                request_id,
+                terminal_ref,
+                state,
+                ctrl_tx,
+                client_closed,
+                inbox,
+                |reply| TerminalCmd::InputPaste {
                     client_id,
                     expected_inc: terminal_ref.incarnation,
                     data,
                     reply,
-                }
-            })
+                },
+            )
             .await;
         }
 
@@ -1871,9 +2520,16 @@ async fn handle_request(
             modifiers,
             event_kind,
         } => {
+            inbox.boost_focused_input(terminal_ref.terminal_id);
             let allow_kitty_keyboard = negotiated_caps.contains(Capabilities::KITTY_KEYBOARD);
-            dispatch_input_cmd(request_id, terminal_ref, state, ctrl_tx, |reply| {
-                TerminalCmd::InputKey {
+            dispatch_input_cmd(
+                request_id,
+                terminal_ref,
+                state,
+                ctrl_tx,
+                client_closed,
+                inbox,
+                |reply| TerminalCmd::InputKey {
                     client_id,
                     expected_inc: terminal_ref.incarnation,
                     key,
@@ -1881,8 +2537,8 @@ async fn handle_request(
                     event_kind,
                     allow_kitty_keyboard,
                     reply,
-                }
-            })
+                },
+            )
             .await;
         }
 
@@ -1894,8 +2550,15 @@ async fn handle_request(
             row,
             modifiers,
         } => {
-            dispatch_input_cmd(request_id, terminal_ref, state, ctrl_tx, |reply| {
-                TerminalCmd::InputMouse {
+            inbox.boost_focused_input(terminal_ref.terminal_id);
+            dispatch_input_cmd(
+                request_id,
+                terminal_ref,
+                state,
+                ctrl_tx,
+                client_closed,
+                inbox,
+                |reply| TerminalCmd::InputMouse {
                     client_id,
                     expected_inc: terminal_ref.incarnation,
                     kind,
@@ -1904,8 +2567,8 @@ async fn handle_request(
                     row,
                     modifiers,
                     reply,
-                }
-            })
+                },
+            )
             .await;
         }
 
@@ -1913,14 +2576,21 @@ async fn handle_request(
             terminal_ref,
             focused,
         } => {
-            dispatch_input_cmd(request_id, terminal_ref, state, ctrl_tx, |reply| {
-                TerminalCmd::InputFocus {
+            inbox.boost_focused_input(terminal_ref.terminal_id);
+            dispatch_input_cmd(
+                request_id,
+                terminal_ref,
+                state,
+                ctrl_tx,
+                client_closed,
+                inbox,
+                |reply| TerminalCmd::InputFocus {
                     client_id,
                     expected_inc: terminal_ref.incarnation,
                     focused,
                     reply,
-                }
-            })
+                },
+            )
             .await;
         }
 
@@ -1936,6 +2606,9 @@ async fn handle_request(
                     ErrorCode::TerminalNotFound,
                     Some(terminal_ref),
                     format!("terminal {} not found", terminal_ref.terminal_id.0),
+                    state,
+                    client_closed,
+                    inbox,
                 )
                 .await;
                 return;
@@ -1953,16 +2626,43 @@ async fn handle_request(
                 })
                 .await
             {
-                send_err(ctrl_tx, request_id, code, Some(terminal_ref), detail).await;
+                send_err(
+                    ctrl_tx,
+                    request_id,
+                    code,
+                    Some(terminal_ref),
+                    detail,
+                    state,
+                    client_closed,
+                    inbox,
+                )
+                .await;
                 return;
             }
 
             match rx.await {
                 Ok(Ok(page)) => {
-                    let _ = ctrl_tx.send((request_id, page)).await;
+                    let _ = enqueue_ctrl(
+                        ctrl_tx,
+                        CtrlItem::Msg(request_id, page),
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
                 }
                 Ok(Err((code, detail))) => {
-                    send_err(ctrl_tx, request_id, code, Some(terminal_ref), detail).await;
+                    send_err(
+                        ctrl_tx,
+                        request_id,
+                        code,
+                        Some(terminal_ref),
+                        detail,
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
                 }
                 Err(_) => {
                     send_err(
@@ -1971,6 +2671,9 @@ async fn handle_request(
                         ErrorCode::TerminalNotFound,
                         Some(terminal_ref),
                         format!("terminal {} closed", terminal_ref.terminal_id.0),
+                        state,
+                        client_closed,
+                        inbox,
                     )
                     .await;
                 }
@@ -1991,12 +2694,21 @@ async fn handle_request(
                     ErrorCode::InvalidArgument,
                     Some(terminal_ref),
                     err.to_string(),
+                    state,
+                    client_closed,
+                    inbox,
                 )
                 .await;
                 return;
             }
-            dispatch_input_cmd(request_id, terminal_ref, state, ctrl_tx, |reply| {
-                TerminalCmd::Resize {
+            dispatch_input_cmd(
+                request_id,
+                terminal_ref,
+                state,
+                ctrl_tx,
+                client_closed,
+                inbox,
+                |reply| TerminalCmd::Resize {
                     client_id,
                     expected_inc: terminal_ref.incarnation,
                     cols,
@@ -2004,10 +2716,9 @@ async fn handle_request(
                     cell_width_px,
                     cell_height_px,
                     reply,
-                }
-            })
+                },
+            )
             .await;
-            wake_writer.notify_one();
         }
 
         other => {
@@ -2017,6 +2728,9 @@ async fn handle_request(
                 ErrorCode::InvalidOpcode,
                 None,
                 format!("unexpected client message {:?}", other.opcode()),
+                state,
+                client_closed,
+                inbox,
             )
             .await;
         }
@@ -2027,7 +2741,9 @@ async fn dispatch_input_cmd<F>(
     request_id: u32,
     terminal_ref: TerminalRef,
     state: &Arc<DaemonState>,
-    ctrl_tx: &mpsc::Sender<(u32, Message)>,
+    ctrl_tx: &mpsc::Sender<CtrlItem>,
+    client_closed: &AtomicBool,
+    inbox: &ClientInbox,
     build_cmd: F,
 ) where
     F: FnOnce(oneshot::Sender<Result<(), (ErrorCode, String)>>) -> TerminalCmd,
@@ -2039,6 +2755,9 @@ async fn dispatch_input_cmd<F>(
             ErrorCode::TerminalNotFound,
             Some(terminal_ref),
             format!("terminal {} not found", terminal_ref.terminal_id.0),
+            state,
+            client_closed,
+            inbox,
         )
         .await;
         return;
@@ -2046,16 +2765,43 @@ async fn dispatch_input_cmd<F>(
 
     let (tx, rx) = oneshot::channel();
     if let Err((code, detail)) = handle.send_cmd(build_cmd(tx)).await {
-        send_err(ctrl_tx, request_id, code, Some(terminal_ref), detail).await;
+        send_err(
+            ctrl_tx,
+            request_id,
+            code,
+            Some(terminal_ref),
+            detail,
+            state,
+            client_closed,
+            inbox,
+        )
+        .await;
         return;
     }
 
     match rx.await {
         Ok(Ok(())) => {
-            let _ = ctrl_tx.send((request_id, Message::Ok)).await;
+            let _ = enqueue_ctrl(
+                ctrl_tx,
+                CtrlItem::Msg(request_id, Message::Ok),
+                state,
+                client_closed,
+                inbox,
+            )
+            .await;
         }
         Ok(Err((code, detail))) => {
-            send_err(ctrl_tx, request_id, code, Some(terminal_ref), detail).await;
+            send_err(
+                ctrl_tx,
+                request_id,
+                code,
+                Some(terminal_ref),
+                detail,
+                state,
+                client_closed,
+                inbox,
+            )
+            .await;
         }
         Err(_) => {
             send_err(
@@ -2064,6 +2810,9 @@ async fn dispatch_input_cmd<F>(
                 ErrorCode::TerminalNotFound,
                 Some(terminal_ref),
                 format!("terminal {} closed", terminal_ref.terminal_id.0),
+                state,
+                client_closed,
+                inbox,
             )
             .await;
         }

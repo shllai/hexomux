@@ -1,0 +1,418 @@
+{
+  "schema_version": 1,
+  "backend": "tmux-attach",
+  "commit_sha": "798e2488",
+  "scale": 256,
+  "shard": "stress",
+  "workloads": [
+    "focused_flood",
+    "churn",
+    "resize",
+    "slow_reader"
+  ],
+  "wall_timeout_secs": 360,
+  "shard_wall_secs": 61.394,
+  "timed_out": false,
+  "passed": true,
+  "replay_command": "python3 bench/run_bench.py --backend tmux-attach --tmux-bin /home/ubuntu/.local/share/shll/bin/tmux --scale 256 --shard stress --duration-secs 6.0 --wall-timeout-secs 360 --commit-sha 798e2488",
+  "hardware": {
+    "captured_at_utc": "2026-12-26T21:39:14Z",
+    "platform": "Linux-7.0.0-1021-aws-x86_64-with-glibc2.39",
+    "system": "Linux",
+    "release": "7.0.0-1021-aws",
+    "machine": "x86_64",
+    "cpu_count_logical": 8,
+    "python_version": "3.15.3",
+    "cpu_model": "AMD EPYC 7571",
+    "memory_total_gib": 31.06,
+    "kernel_pty_max": 4096,
+    "rlimit_nofile": [
+      65536,
+      65536
+    ],
+    "baseline_a_tmux_attach": {
+      "path": "/home/ubuntu/.local/share/shll/bin/tmux",
+      "version": "tmux 3.8a-hk8"
+    },
+    "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "hexomux_git_sha": "95bcc556a451a4cd49948ef9f232a53fa6e8ad90"
+  },
+  "cells": [
+    {
+      "backend": "tmux-attach",
+      "scale": 256,
+      "workload": "focused_flood",
+      "seed": 20264437,
+      "geometry": "80x24",
+      "offered_rate_hz": 25.0,
+      "echo_rate_hz": 20.0,
+      "duration_secs_target": 6.0,
+      "setup_secs": 3.263,
+      "total_wall_secs": 14.997,
+      "timed_out": false,
+      "passed": true,
+      "resources": {
+        "elapsed_secs": 6.123,
+        "server_cpu_pct_avg": 92.6,
+        "server_cpu_pct_peak": 101.32,
+        "server_cpu_secs": 5.67,
+        "helper_cpu_pct_avg": 0.0,
+        "helper_cpu_pct_peak": 0.0,
+        "helper_cpu_secs": 0.0,
+        "receiver_cpu_pct_avg": 51.93,
+        "receiver_cpu_pct_peak": 66.04,
+        "receiver_cpu_secs": 3.18,
+        "helper_plus_receiver_cpu_pct_avg": 51.93,
+        "server_rss_mib_avg": 44.12,
+        "server_rss_mib_peak": 58.28,
+        "helper_rss_mib_avg": 389.62,
+        "helper_rss_mib_peak": 389.62,
+        "receiver_rss_mib_avg": 21.32,
+        "receiver_rss_mib_peak": 21.82,
+        "mux_total_rss_mib_peak": 447.9,
+        "server_fds_peak": 774,
+        "helper_fds_peak": 1536,
+        "receiver_fds_peak": 261,
+        "pane_ptys_peak": 256,
+        "client_ptys_peak": 256,
+        "total_ptys_peak": 512
+      },
+      "throughput": {
+        "rx_bytes_measured": 4571481,
+        "rx_bytes_total": 4760679,
+        "rx_bytes_per_sec": 746608.04,
+        "rx_bytes_per_sec_per_terminal": 2916.44
+      },
+      "focused_input_to_echo": {
+        "sample_count": 96,
+        "min_ms": 8.066,
+        "mean_ms": 39.789,
+        "p50_ms": 28.653,
+        "p95_ms": 124.484,
+        "p99_ms": 212.804,
+        "max_ms": 212.804,
+        "missed": 0
+      },
+      "neighbor_freshness": {
+        "worst_ms": 198.0,
+        "worst_term_id": 2,
+        "p50_ms": 128.0,
+        "p95_ms": 198.0,
+        "p99_ms": 198.0,
+        "sample_count": 2805
+      },
+      "churn": {
+        "operations": 0,
+        "latency": {
+          "sample_count": 0,
+          "min_ms": null,
+          "mean_ms": null,
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "max_ms": null
+        }
+      },
+      "queue_peaks": null,
+      "screen_correctness": {
+        "passed": true,
+        "terminals_checked": 256,
+        "terminals_passed": 256,
+        "frames_verified": 256,
+        "mismatch_count": 0,
+        "mismatches_sample": []
+      },
+      "cleanup": {
+        "server_pid": 4092429,
+        "server_alive_after_cleanup": false,
+        "socket_dir_exists_after_cleanup": false,
+        "helpers_alive_after_cleanup": 0,
+        "cleanup_ok": true,
+        "system_pty_before": 69,
+        "system_pty_after": 69
+      }
+    },
+    {
+      "backend": "tmux-attach",
+      "scale": 256,
+      "workload": "churn",
+      "seed": 20265446,
+      "geometry": "80x24",
+      "offered_rate_hz": 2.0,
+      "echo_rate_hz": 15.0,
+      "duration_secs_target": 6.0,
+      "setup_secs": 3.331,
+      "total_wall_secs": 17.098,
+      "timed_out": false,
+      "passed": true,
+      "resources": {
+        "elapsed_secs": 6.421,
+        "server_cpu_pct_avg": 81.3,
+        "server_cpu_pct_peak": 97.29,
+        "server_cpu_secs": 5.22,
+        "helper_cpu_pct_avg": 0.0,
+        "helper_cpu_pct_peak": 0.0,
+        "helper_cpu_secs": 0.0,
+        "receiver_cpu_pct_avg": 44.7,
+        "receiver_cpu_pct_peak": 63.15,
+        "receiver_cpu_secs": 2.87,
+        "helper_plus_receiver_cpu_pct_avg": 44.7,
+        "server_rss_mib_avg": 30.66,
+        "server_rss_mib_peak": 32.15,
+        "helper_rss_mib_avg": 389.66,
+        "helper_rss_mib_peak": 389.67,
+        "receiver_rss_mib_avg": 21.97,
+        "receiver_rss_mib_peak": 22.01,
+        "mux_total_rss_mib_peak": 421.82,
+        "server_fds_peak": 774,
+        "helper_fds_peak": 1536,
+        "receiver_fds_peak": 261,
+        "pane_ptys_peak": 256,
+        "client_ptys_peak": 256,
+        "total_ptys_peak": 512
+      },
+      "throughput": {
+        "rx_bytes_measured": 7725565,
+        "rx_bytes_total": 8028383,
+        "rx_bytes_per_sec": 1203171.62,
+        "rx_bytes_per_sec_per_terminal": 4699.89
+      },
+      "focused_input_to_echo": {
+        "sample_count": 15,
+        "min_ms": 8.031,
+        "mean_ms": 127.565,
+        "p50_ms": 16.285,
+        "p95_ms": 458.034,
+        "p99_ms": 458.034,
+        "max_ms": 458.034,
+        "missed": 0
+      },
+      "neighbor_freshness": {
+        "worst_ms": 659.0,
+        "worst_term_id": 2,
+        "p50_ms": 548.0,
+        "p95_ms": 659.0,
+        "p99_ms": 659.0,
+        "sample_count": 1020
+      },
+      "churn": {
+        "operations": 24,
+        "latency": {
+          "sample_count": 24,
+          "min_ms": 53.559,
+          "mean_ms": 123.567,
+          "p50_ms": 81.171,
+          "p95_ms": 227.622,
+          "p99_ms": 237.223,
+          "max_ms": 237.223
+        }
+      },
+      "queue_peaks": null,
+      "screen_correctness": {
+        "passed": true,
+        "terminals_checked": 256,
+        "terminals_passed": 256,
+        "frames_verified": 256,
+        "mismatch_count": 0,
+        "mismatches_sample": []
+      },
+      "cleanup": {
+        "server_pid": 4095149,
+        "server_alive_after_cleanup": false,
+        "socket_dir_exists_after_cleanup": false,
+        "helpers_alive_after_cleanup": 0,
+        "cleanup_ok": true,
+        "system_pty_before": 69,
+        "system_pty_after": 69
+      }
+    },
+    {
+      "backend": "tmux-attach",
+      "scale": 256,
+      "workload": "resize",
+      "seed": 20266455,
+      "geometry": "80x24",
+      "offered_rate_hz": 0.0,
+      "echo_rate_hz": 15.0,
+      "duration_secs_target": 6.0,
+      "setup_secs": 3.195,
+      "total_wall_secs": 14.47,
+      "timed_out": false,
+      "passed": true,
+      "resources": {
+        "elapsed_secs": 8.44,
+        "server_cpu_pct_avg": 73.1,
+        "server_cpu_pct_peak": 87.91,
+        "server_cpu_secs": 6.17,
+        "helper_cpu_pct_avg": 0.0,
+        "helper_cpu_pct_peak": 0.0,
+        "helper_cpu_secs": 0.0,
+        "receiver_cpu_pct_avg": 23.7,
+        "receiver_cpu_pct_peak": 53.7,
+        "receiver_cpu_secs": 2.0,
+        "helper_plus_receiver_cpu_pct_avg": 23.7,
+        "server_rss_mib_avg": 35.76,
+        "server_rss_mib_peak": 44.39,
+        "helper_rss_mib_avg": 389.64,
+        "helper_rss_mib_peak": 389.64,
+        "receiver_rss_mib_avg": 22.01,
+        "receiver_rss_mib_peak": 22.02,
+        "mux_total_rss_mib_peak": 434.03,
+        "server_fds_peak": 774,
+        "helper_fds_peak": 1536,
+        "receiver_fds_peak": 261,
+        "pane_ptys_peak": 256,
+        "client_ptys_peak": 256,
+        "total_ptys_peak": 512
+      },
+      "throughput": {
+        "rx_bytes_measured": 3270081,
+        "rx_bytes_total": 4435700,
+        "rx_bytes_per_sec": 387450.36,
+        "rx_bytes_per_sec_per_terminal": 1513.48
+      },
+      "focused_input_to_echo": {
+        "sample_count": 19,
+        "min_ms": 6.349,
+        "mean_ms": 7.831,
+        "p50_ms": 6.808,
+        "p95_ms": 17.681,
+        "p99_ms": 17.681,
+        "max_ms": 17.681,
+        "missed": 0
+      },
+      "neighbor_freshness": {
+        "worst_ms": 0.0,
+        "worst_term_id": null,
+        "p50_ms": null,
+        "p95_ms": null,
+        "p99_ms": null,
+        "sample_count": 0
+      },
+      "churn": {
+        "operations": 0,
+        "latency": {
+          "sample_count": 0,
+          "min_ms": null,
+          "mean_ms": null,
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "max_ms": null
+        }
+      },
+      "queue_peaks": null,
+      "screen_correctness": {
+        "passed": true,
+        "terminals_checked": 256,
+        "terminals_passed": 256,
+        "frames_verified": 1280,
+        "mismatch_count": 0,
+        "mismatches_sample": []
+      },
+      "cleanup": {
+        "server_pid": 4098261,
+        "server_alive_after_cleanup": false,
+        "socket_dir_exists_after_cleanup": false,
+        "helpers_alive_after_cleanup": 0,
+        "cleanup_ok": true,
+        "system_pty_before": 69,
+        "system_pty_after": 69
+      }
+    },
+    {
+      "backend": "tmux-attach",
+      "scale": 256,
+      "workload": "slow_reader",
+      "seed": 20267464,
+      "geometry": "80x24",
+      "offered_rate_hz": 20.0,
+      "echo_rate_hz": 15.0,
+      "duration_secs_target": 6.0,
+      "setup_secs": 3.383,
+      "total_wall_secs": 14.82,
+      "timed_out": false,
+      "passed": true,
+      "resources": {
+        "elapsed_secs": 6.11,
+        "server_cpu_pct_avg": 83.3,
+        "server_cpu_pct_peak": 95.5,
+        "server_cpu_secs": 5.09,
+        "helper_cpu_pct_avg": 0.0,
+        "helper_cpu_pct_peak": 0.0,
+        "helper_cpu_secs": 0.0,
+        "receiver_cpu_pct_avg": 38.62,
+        "receiver_cpu_pct_peak": 41.98,
+        "receiver_cpu_secs": 2.36,
+        "helper_plus_receiver_cpu_pct_avg": 38.62,
+        "server_rss_mib_avg": 36.05,
+        "server_rss_mib_peak": 44.18,
+        "helper_rss_mib_avg": 389.69,
+        "helper_rss_mib_peak": 389.69,
+        "receiver_rss_mib_avg": 22.02,
+        "receiver_rss_mib_peak": 22.03,
+        "mux_total_rss_mib_peak": 433.87,
+        "server_fds_peak": 774,
+        "helper_fds_peak": 1536,
+        "receiver_fds_peak": 261,
+        "pane_ptys_peak": 256,
+        "client_ptys_peak": 256,
+        "total_ptys_peak": 512
+      },
+      "throughput": {
+        "rx_bytes_measured": 2280974,
+        "rx_bytes_total": 2791379,
+        "rx_bytes_per_sec": 373318.17,
+        "rx_bytes_per_sec_per_terminal": 1458.27
+      },
+      "focused_input_to_echo": {
+        "sample_count": 83,
+        "min_ms": 5.973,
+        "mean_ms": 30.195,
+        "p50_ms": 22.897,
+        "p95_ms": 96.318,
+        "p99_ms": 103.904,
+        "max_ms": 103.904,
+        "missed": 0
+      },
+      "neighbor_freshness": {
+        "worst_ms": 152.0,
+        "worst_term_id": 2,
+        "p50_ms": 137.0,
+        "p95_ms": 152.0,
+        "p99_ms": 152.0,
+        "sample_count": 2453
+      },
+      "churn": {
+        "operations": 0,
+        "latency": {
+          "sample_count": 0,
+          "min_ms": null,
+          "mean_ms": null,
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "max_ms": null
+        }
+      },
+      "queue_peaks": null,
+      "screen_correctness": {
+        "passed": true,
+        "terminals_checked": 256,
+        "terminals_passed": 256,
+        "frames_verified": 256,
+        "mismatch_count": 0,
+        "mismatches_sample": []
+      },
+      "cleanup": {
+        "server_pid": 4102247,
+        "server_alive_after_cleanup": false,
+        "socket_dir_exists_after_cleanup": false,
+        "helpers_alive_after_cleanup": 0,
+        "cleanup_ok": true,
+        "system_pty_before": 69,
+        "system_pty_after": 69
+      }
+    }
+  ]
+}

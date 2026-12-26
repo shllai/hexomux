@@ -20,6 +20,10 @@ fn print_help() {
            --shards <N>                Number of !Send libghostty-vt worker shards\n\
            --max-scrollback-lines <N>  Maximum scrollback lines per terminal (default 10000)\n\
            --max-scrollback-bytes <N>  Maximum scrollback memory in bytes per terminal (default 16 MiB)\n\
+           --metrics-path <PATH>       Write scheduler & queue-peak JSON metrics on SIGUSR1 / shutdown\n\
+           --per-client-staging-bytes <N> Per-client outbound staging byte ceiling\n\
+           --total-staging-bytes <N>   Daemon-wide outbound staging byte ceiling\n\
+           --stalled-timeout-ms <MS>   Disconnect stalled readers after <MS> unwritable ms\n\
            -h, --help                  Show this help"
     );
 }
@@ -34,6 +38,10 @@ fn parse_args() -> Result<Option<DaemonConfig>, String> {
     let mut shards: Option<usize> = None;
     let mut max_scrollback_lines: Option<usize> = None;
     let mut max_scrollback_bytes: Option<usize> = None;
+    let mut metrics_path: Option<PathBuf> = None;
+    let mut per_client_staging: Option<usize> = None;
+    let mut total_staging: Option<usize> = None;
+    let mut stalled_timeout_ms: Option<u64> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -106,6 +114,39 @@ fn parse_args() -> Result<Option<DaemonConfig>, String> {
                     .map_err(|_| format!("invalid --max-scrollback-bytes `{v}`"))?;
                 max_scrollback_bytes = Some(parsed);
             }
+            "--metrics-path" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "--metrics-path requires a path".to_string())?;
+                metrics_path = Some(PathBuf::from(v));
+            }
+            "--per-client-staging-bytes" => {
+                let v = args.next().ok_or_else(|| {
+                    "--per-client-staging-bytes requires a byte count".to_string()
+                })?;
+                let parsed: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --per-client-staging-bytes `{v}`"))?;
+                per_client_staging = Some(parsed);
+            }
+            "--total-staging-bytes" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "--total-staging-bytes requires a byte count".to_string())?;
+                let parsed: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --total-staging-bytes `{v}`"))?;
+                total_staging = Some(parsed);
+            }
+            "--stalled-timeout-ms" => {
+                let v = args
+                    .next()
+                    .ok_or_else(|| "--stalled-timeout-ms requires milliseconds".to_string())?;
+                let parsed: u64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --stalled-timeout-ms `{v}`"))?;
+                stalled_timeout_ms = Some(parsed.max(50));
+            }
             other => {
                 return Err(format!("unknown argument `{other}` (use --help)"));
             }
@@ -142,6 +183,16 @@ fn parse_args() -> Result<Option<DaemonConfig>, String> {
     }
     if let Some(bytes) = max_scrollback_bytes {
         cfg.scrollback_limits.max_bytes = bytes;
+    }
+    cfg.metrics_path = metrics_path;
+    if let Some(bytes) = per_client_staging {
+        cfg.backpressure.per_client_staging_limit_bytes = bytes;
+    }
+    if let Some(bytes) = total_staging {
+        cfg.backpressure.total_staging_limit_bytes = bytes;
+    }
+    if let Some(ms) = stalled_timeout_ms {
+        cfg.backpressure.stalled_writer_timeout = std::time::Duration::from_millis(ms);
     }
     Ok(Some(cfg))
 }

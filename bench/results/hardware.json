@@ -1,0 +1,77 @@
+{
+  "captured_at_utc": "2026-12-26T21:40:56Z",
+  "platform": "Linux-7.0.0-1021-aws-x86_64-with-glibc2.39",
+  "system": "Linux",
+  "release": "7.0.0-1021-aws",
+  "machine": "x86_64",
+  "cpu_count_logical": 8,
+  "python_version": "3.15.3",
+  "cpu_model": "AMD EPYC 7571",
+  "memory_total_gib": 31.06,
+  "kernel_pty_max": 4096,
+  "rlimit_nofile": [
+    65536,
+    65536
+  ],
+  "baseline_a_tmux_attach": {
+    "path": "/home/ubuntu/.local/share/shll/bin/tmux",
+    "version": "tmux 3.8a-hk8",
+    "commit_sha": "798e2488cbe1b4fa8b56460268b305174f195761",
+    "commit_short": "798e2488"
+  },
+  "baseline_b_stream_mux": {
+    "path": "/home/ubuntu/code/shllai/tmux.worktrees/g2-tty-t1/tmux",
+    "version": "tmux 3.8a-hk7",
+    "commit_sha": "8f08bb2925a16b3c32175ca12e7ec5705aee3649",
+    "commit_short": "8f08bb29"
+  },
+  "rustc_version": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "hexomux_git_sha": "95bcc556a451a4cd49948ef9f232a53fa6e8ad90",
+  "candidate_c_hexomux": {
+    "binary": "target/release/hexomuxd",
+    "protocol": "HMXP v1 (UDS)",
+    "commit_sha": "95bcc556a451a4cd49948ef9f232a53fa6e8ad90",
+    "alternating_order": {
+      "n1_all": [
+        "tmux-attach",
+        "stream-mux",
+        "hexomux"
+      ],
+      "n16_all": [
+        "stream-mux",
+        "hexomux",
+        "tmux-attach"
+      ],
+      "n64_steady": [
+        "hexomux",
+        "tmux-attach",
+        "stream-mux"
+      ],
+      "n64_stress": [
+        "tmux-attach",
+        "stream-mux",
+        "hexomux"
+      ],
+      "n100_steady": [
+        "stream-mux",
+        "hexomux",
+        "tmux-attach"
+      ],
+      "n100_stress": [
+        "hexomux",
+        "tmux-attach",
+        "stream-mux"
+      ],
+      "n256_steady": [
+        "tmux-attach",
+        "stream-mux",
+        "hexomux"
+      ],
+      "n256_stress": [
+        "stream-mux",
+        "hexomux",
+        "tmux-attach"
+      ]
+    }
+  }
+}
