@@ -103,3 +103,6 @@ jobs:
             --dirty-overlay \
             --out "$SHOT_DIR/live_16.png"
           test -s "$SHOT_DIR/live_16.png"
+
+      - name: Benchmark harness unit, oracle parity, baseline integrity, and fault-injection tests
+        run: python3 bench/test_harness.py

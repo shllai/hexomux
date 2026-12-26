@@ -1,0 +1,208 @@
+{
+  "schema_version": 1,
+  "status": "frozen_for_hm4",
+  "issue": "SHL-80",
+  "description": "Proposed numerical qualification budgets for HexoMux (HM4), frozen from Before baselines A (tmux-attach 798e2488) and B (stream-mux 8f08bb29) on AMD EPYC 7571 (8 vCPU, 31 GiB RAM, Linux 7.0).",
+  "global_invariants": {
+    "screen_correctness_mismatch_count": 0,
+    "focused_input_to_echo_missed": 0,
+    "cleanup_ok": true,
+    "shard_wall_target_secs": 300,
+    "shard_wall_timeout_secs": 360,
+    "pty_ratio_max": 1.0
+  },
+  "scale_budgets": {
+    "64": {
+      "idle": {
+        "max_echo_p50_ms": 2.0,
+        "max_echo_p99_ms": 8.0,
+        "max_server_cpu_pct": 3.0,
+        "max_mux_rss_mib": 64.0,
+        "max_total_ptys": 64
+      },
+      "one_active": {
+        "max_echo_p50_ms": 2.0,
+        "max_echo_p99_ms": 8.0,
+        "max_worst_neighbor_freshness_ms": 25.0,
+        "max_server_cpu_pct": 12.0,
+        "max_mux_rss_mib": 64.0,
+        "max_total_ptys": 64
+      },
+      "all_logs": {
+        "max_echo_p50_ms": 5.0,
+        "max_echo_p99_ms": 16.0,
+        "max_worst_neighbor_freshness_ms": 100.0,
+        "max_server_cpu_pct": 25.0,
+        "max_mux_rss_mib": 64.0,
+        "max_total_ptys": 64
+      },
+      "all_tui": {
+        "max_echo_p50_ms": 5.0,
+        "max_echo_p99_ms": 16.0,
+        "max_worst_neighbor_freshness_ms": 320.0,
+        "max_server_cpu_pct": 35.0,
+        "max_mux_rss_mib": 64.0,
+        "max_total_ptys": 64
+      },
+      "focused_flood": {
+        "max_echo_p50_ms": 5.0,
+        "max_echo_p99_ms": 16.0,
+        "max_worst_neighbor_freshness_ms": 100.0,
+        "max_server_cpu_pct": 35.0,
+        "max_mux_rss_mib": 64.0,
+        "max_total_ptys": 64
+      },
+      "churn": {
+        "max_echo_p50_ms": 8.0,
+        "max_echo_p99_ms": 25.0,
+        "max_worst_neighbor_freshness_ms": 620.0,
+        "max_server_cpu_pct": 35.0,
+        "max_mux_rss_mib": 64.0,
+        "max_total_ptys": 64
+      },
+      "resize": {
+        "max_echo_p50_ms": 2.0,
+        "max_echo_p99_ms": 8.0,
+        "max_server_cpu_pct": 15.0,
+        "max_mux_rss_mib": 64.0,
+        "max_total_ptys": 64
+      },
+      "slow_reader": {
+        "max_echo_p50_ms": 5.0,
+        "max_echo_p99_ms": 16.0,
+        "max_worst_neighbor_freshness_ms": 100.0,
+        "max_server_cpu_pct": 25.0,
+        "max_mux_rss_mib": 64.0,
+        "max_total_ptys": 64
+      }
+    },
+    "100": {
+      "idle": {
+        "max_echo_p50_ms": 3.0,
+        "max_echo_p99_ms": 10.0,
+        "max_server_cpu_pct": 5.0,
+        "max_mux_rss_mib": 96.0,
+        "max_total_ptys": 100
+      },
+      "one_active": {
+        "max_echo_p50_ms": 3.0,
+        "max_echo_p99_ms": 10.0,
+        "max_worst_neighbor_freshness_ms": 30.0,
+        "max_server_cpu_pct": 15.0,
+        "max_mux_rss_mib": 96.0,
+        "max_total_ptys": 100
+      },
+      "all_logs": {
+        "max_echo_p50_ms": 6.0,
+        "max_echo_p99_ms": 20.0,
+        "max_worst_neighbor_freshness_ms": 120.0,
+        "max_server_cpu_pct": 40.0,
+        "max_mux_rss_mib": 96.0,
+        "max_total_ptys": 100
+      },
+      "all_tui": {
+        "max_echo_p50_ms": 6.0,
+        "max_echo_p99_ms": 20.0,
+        "max_worst_neighbor_freshness_ms": 350.0,
+        "max_server_cpu_pct": 55.0,
+        "max_mux_rss_mib": 96.0,
+        "max_total_ptys": 100
+      },
+      "focused_flood": {
+        "max_echo_p50_ms": 6.0,
+        "max_echo_p99_ms": 20.0,
+        "max_worst_neighbor_freshness_ms": 120.0,
+        "max_server_cpu_pct": 55.0,
+        "max_mux_rss_mib": 96.0,
+        "max_total_ptys": 100
+      },
+      "churn": {
+        "max_echo_p50_ms": 8.0,
+        "max_echo_p99_ms": 30.0,
+        "max_worst_neighbor_freshness_ms": 650.0,
+        "max_server_cpu_pct": 50.0,
+        "max_mux_rss_mib": 96.0,
+        "max_total_ptys": 100
+      },
+      "resize": {
+        "max_echo_p50_ms": 3.0,
+        "max_echo_p99_ms": 10.0,
+        "max_server_cpu_pct": 20.0,
+        "max_mux_rss_mib": 96.0,
+        "max_total_ptys": 100
+      },
+      "slow_reader": {
+        "max_echo_p50_ms": 6.0,
+        "max_echo_p99_ms": 20.0,
+        "max_worst_neighbor_freshness_ms": 120.0,
+        "max_server_cpu_pct": 40.0,
+        "max_mux_rss_mib": 96.0,
+        "max_total_ptys": 100
+      }
+    },
+    "256": {
+      "idle": {
+        "max_echo_p50_ms": 4.0,
+        "max_echo_p99_ms": 12.0,
+        "max_server_cpu_pct": 10.0,
+        "max_mux_rss_mib": 192.0,
+        "max_total_ptys": 256
+      },
+      "one_active": {
+        "max_echo_p50_ms": 5.0,
+        "max_echo_p99_ms": 15.0,
+        "max_worst_neighbor_freshness_ms": 40.0,
+        "max_server_cpu_pct": 25.0,
+        "max_mux_rss_mib": 192.0,
+        "max_total_ptys": 256
+      },
+      "all_logs": {
+        "max_echo_p50_ms": 8.0,
+        "max_echo_p99_ms": 25.0,
+        "max_worst_neighbor_freshness_ms": 150.0,
+        "max_server_cpu_pct": 90.0,
+        "max_mux_rss_mib": 192.0,
+        "max_total_ptys": 256
+      },
+      "all_tui": {
+        "max_echo_p50_ms": 10.0,
+        "max_echo_p99_ms": 35.0,
+        "max_worst_neighbor_freshness_ms": 400.0,
+        "max_server_cpu_pct": 120.0,
+        "max_mux_rss_mib": 192.0,
+        "max_total_ptys": 256
+      },
+      "focused_flood": {
+        "max_echo_p50_ms": 8.0,
+        "max_echo_p99_ms": 25.0,
+        "max_worst_neighbor_freshness_ms": 150.0,
+        "max_server_cpu_pct": 120.0,
+        "max_mux_rss_mib": 192.0,
+        "max_total_ptys": 256
+      },
+      "churn": {
+        "max_echo_p50_ms": 10.0,
+        "max_echo_p99_ms": 40.0,
+        "max_worst_neighbor_freshness_ms": 700.0,
+        "max_server_cpu_pct": 100.0,
+        "max_mux_rss_mib": 192.0,
+        "max_total_ptys": 256
+      },
+      "resize": {
+        "max_echo_p50_ms": 5.0,
+        "max_echo_p99_ms": 15.0,
+        "max_server_cpu_pct": 35.0,
+        "max_mux_rss_mib": 192.0,
+        "max_total_ptys": 256
+      },
+      "slow_reader": {
+        "max_echo_p50_ms": 8.0,
+        "max_echo_p99_ms": 25.0,
+        "max_worst_neighbor_freshness_ms": 150.0,
+        "max_server_cpu_pct": 90.0,
+        "max_mux_rss_mib": 192.0,
+        "max_total_ptys": 256
+      }
+    }
+  }
+}

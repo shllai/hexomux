@@ -7,6 +7,7 @@ members = [
     "crates/hexomux-daemon",
     "crates/hexomux",
     "crates/hexomux-oracle",
+    "crates/hexomux-bench-workload",
 ]
 
 [workspace.package]

@@ -11,6 +11,8 @@ Standalone Rust terminal multiplexer with native grid streaming (`libghostty-vt`
 - `crates/hexomux-oracle` — Independent headless differential test client (`hexomux-oracle`, zero daemon crate dependency) verifying screens, truecolor/BCE, wide CJK, emoji/graphemes, erase, scroll, wrap, resize, fragmentation, multi-subscriber coalescing, reconnect/resync, restart/restorable manifest, CLI lifecycle, and zero-leak teardown.
 - `crates/hexomux-mock` — Golden binary fixture corpus builder/verifier, standalone multi-terminal mock server (`hexomux-mock-server`), and smoke decoder client (`hexomux-smoke-client`).
 - `crates/hexomux-viewer` — Standalone desktop & headless software visual test viewer (`hexomux-viewer`) supporting offline `.hmx` fixture replay and live Unix-socket inspection with zero HexoKit or browser dependency.
+- `crates/hexomux-bench-workload` — Pure-std deterministic workload generator binary used by the isolated benchmark harness.
+- `bench/` — Isolated before/after benchmark harness, VT100 screen correctness oracle, deliberate fault tests, and committed Before baselines for `tmux` attach (`798e2488`) and `stream-mux` (`8f08bb29`) + frozen `HM4` qualification budgets (`bench/baselines/`).
 - `fixtures/v1/` — Checked-in deterministic binary `.hmx` wire fixtures.
 - `scripts/verify-headless.sh` — One-command standalone headless verification suite.
 - `scripts/build-ghostty-vt-linux.sh` — Linux helper to build and cache the pinned `libghostty-vt` 1.0.1 static archive using Zig 0.17.x (macOS links the official prebuilt XCFramework automatically).

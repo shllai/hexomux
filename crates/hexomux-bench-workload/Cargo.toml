@@ -1,0 +1,11 @@
+[package]
+name = "hexomux-bench-workload"
+description = "Deterministic terminal workload generator for HexoMux isolated benchmarks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
