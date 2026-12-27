@@ -1059,9 +1059,8 @@ fn check_soft_wrap_and_resize_reflow(cfg: &OracleConfig) -> Result<String, Strin
     // immediately instead of deferring it until `sleep` exits.
     let stty_out = ws.path("stty_size.txt");
     let stty_cmd = format!(
-        "trap 'stty size > {}; exit 0' WINCH; stty size > {}.init; sleep 5 & wait",
-        stty_out.display(),
-        stty_out.display()
+        "trap 'stty size > {p}.tmp && mv {p}.tmp {p}; exit 0' WINCH; stty size > {p}.init.tmp && mv {p}.init.tmp {p}.init; sleep 5 & wait",
+        p = stty_out.display()
     );
     let resp = client.rpc(
         &Message::TerminalCreate {
@@ -1512,8 +1511,8 @@ fn check_daemon_restart_manifest_restorable(cfg: &OracleConfig) -> Result<String
     let marker = ws.path("launched.marker");
 
     let cmd_script = format!(
-        "pwd > '{}'; printf 'LAUNCHED_IN_%s\\n' \"$(pwd)\"; sleep 30",
-        marker.display()
+        "pwd > '{m}.tmp' && mv '{m}.tmp' '{m}'; printf 'LAUNCHED_IN_%s\\n' \"$(pwd)\"; sleep 30",
+        m = marker.display()
     );
 
     // 1. Start daemon #1 and create 2 terminals with labels and custom cwd
@@ -4411,8 +4410,8 @@ fn check_pty_self_identity_env_and_secret_hygiene(cfg: &OracleConfig) -> Result<
         "printf 'TID=%s\\nINC=%s\\nSOCK=%s\\nEPH=%s\\nKEY=%s\\nPREF=%s\\nKEEP=%s\\nMETA=%s\\n' \
          \"$HEXOMUX_TERMINAL_ID\" \"$HEXOMUX_INCARNATION\" \"$HEXOMUX_SOCKET\" \
          \"$MY_EPHEMERAL\" \"$OPENAI_API_KEY\" \"$TEMP_PREFIX_FOO\" \"$CUSTOM_KEEP\" \"$HEXOMUX_EPHEMERAL_ENV\" \
-         > '{}'; sleep 30",
-        dump_path.display()
+         > '{p}.tmp' && mv '{p}.tmp' '{p}'; sleep 30",
+        p = dump_path.display()
     );
 
     let tref = match client.rpc(
