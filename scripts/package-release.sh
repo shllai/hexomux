@@ -166,7 +166,7 @@ verify_version_bin() {
     # Cross-compiled binary (e.g. darwin-arm64 built on darwin-amd64):
     # verify embedded version contract statically alongside Mach-O/linkage/codesign checks.
     local needle="version v${ver}"
-    if ! strings -a "$path" | grep -Fq "$needle"; then
+    if ! LC_ALL=C grep -aFq "$needle" "$path"; then
       echo "ERROR: Cross-compiled ${path} does not contain embedded version string '${needle}'." >&2
       exit 1
     fi
