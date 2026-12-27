@@ -697,6 +697,10 @@ fn handle_request(
                         TerminalState::Exited { exit_code, signal } => {
                             WaitStatus::Exited { exit_code, signal }
                         }
+                        TerminalState::Restorable => WaitStatus::Exited {
+                            exit_code: None,
+                            signal: None,
+                        },
                     };
                     let _ = tx.send((
                         request_id,

@@ -7,3 +7,4 @@ wide_cjk_and_wraps.hmx | 249 | 1 | 1 | Wide CJK (Wide + SpacerTail), end-of-row 
 emoji_graphemes.hmx | 228 | 1 | 1 | Multi-codepoint UTF-8 grapheme clusters (ZWJ family, flags, skin tone, combining marks)
 cursor_shapes_and_modes.hmx | 675 | 5 | 5 | All cursor shapes (Block, Underline, Bar, HollowBlock), visibility/blink toggles, and terminal modes
 interleaved_streams_and_fragmentation.hmx | 20531 | 28 | 9 | Interleaved multi-terminal streams with fragmented snapshot + priority delta + ordered one-shot events
+metadata_ownership_and_lifecycle.hmx | 1396 | 22 | 22 | Restorable state, TERMINAL_DESCRIBE/SET_LABELS, TAKE_OWNERSHIP + OwnershipChanged, and SUBSCRIBE_LIFECYCLE stream

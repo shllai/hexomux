@@ -245,6 +245,7 @@ impl From<&TerminalInfo> for JsonTerminal {
         let (state, exit_code, signal) = match info.state {
             TerminalState::Running => ("running", None, None),
             TerminalState::Exited { exit_code, signal } => ("exited", exit_code, signal),
+            TerminalState::Restorable => ("restorable", None, None),
         };
         Self {
             terminal_id: info.terminal_ref.terminal_id.0,
@@ -318,7 +319,8 @@ fn format_state(state: TerminalState) -> String {
         TerminalState::Exited {
             exit_code: None,
             signal: None,
-        } => "exited(restorable)".into(),
+        } => "exited".into(),
+        TerminalState::Restorable => "restorable".into(),
     }
 }
 

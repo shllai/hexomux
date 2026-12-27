@@ -7,24 +7,24 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hexomux_proto::{
     bind_unix_listener, validate_grid_dims, Capabilities, ErrorCode, FragmentReassembler, Frame,
-    FrameHeader, Incarnation, Message, ProtocolError, SubscribeFlags, SubscriptionPriority,
-    TerminalId, TerminalInfo, TerminalRef, TerminalState, WaitStatus,
-    DEFAULT_MAX_FRAME_PAYLOAD_LEN, FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD_LEN, MAX_PASTE_LEN,
-    MIN_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION_V1,
+    FrameHeader, Incarnation, LifecycleEvent, Message, ProtocolError, SubscribeFlags,
+    SubscriptionPriority, TerminalEvent, TerminalId, TerminalInfo, TerminalRef, TerminalState,
+    WaitStatus, DEFAULT_MAX_FRAME_PAYLOAD_LEN, FRAME_HEADER_LEN, MAX_FRAME_PAYLOAD_LEN,
+    MAX_PASTE_LEN, MIN_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION_V1,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, Notify};
 
-use crate::manifest::{split_labels_from_env, Manifest, TerminalDescriptor};
+use crate::manifest::{filter_env_for_manifest, split_spawn_env, Manifest, TerminalDescriptor};
 use crate::scheduler::{
     downgrade_grid_message, BackpressureConfig, ClientInbox, ClientSub, OutboundStager,
     SchedulerMetricsSnapshot, StagingBudget,
 };
 use crate::shard::{
-    ScrollbackLimits, SequencedTerminalEvent, ShardPool, SpawnSpec, StateChangeEvent, TerminalCmd,
-    TerminalHandle,
+    LifecycleBus, ScrollbackLimits, SequencedLifecycleEvent, SequencedTerminalEvent, ShardPool,
+    SpawnSpec, StateChangeEvent, TerminalCmd, TerminalHandle,
 };
 
 /// Capabilities advertised by `hexomuxd` in Wire Protocol v1.
@@ -41,6 +41,9 @@ pub struct DaemonConfig {
     pub scrollback_limits: ScrollbackLimits,
     pub backpressure: BackpressureConfig,
     pub metrics_path: Option<PathBuf>,
+    /// Additional env var names or prefix patterns (`FOO*`) excluded from persisted `manifest.json`
+    /// descriptors (still delivered to the spawned child PTY).
+    pub manifest_exclude_env: Vec<String>,
 }
 
 impl DaemonConfig {
@@ -57,6 +60,7 @@ impl DaemonConfig {
             scrollback_limits: ScrollbackLimits::default(),
             backpressure: BackpressureConfig::default(),
             metrics_path: None,
+            manifest_exclude_env: Vec::new(),
         }
     }
 }
@@ -65,8 +69,10 @@ struct DaemonState {
     terminals: RwLock<HashMap<TerminalId, Arc<TerminalHandle>>>,
     manifest: Mutex<Manifest>,
     manifest_path: Option<PathBuf>,
+    manifest_exclude_env: Vec<String>,
     metrics_path: Option<PathBuf>,
     shards: ShardPool,
+    lifecycle: LifecycleBus,
     max_frame_payload_len: u32,
     default_fps: u16,
     backpressure: BackpressureConfig,
@@ -229,7 +235,20 @@ async fn init_daemon(
         None => Manifest::default(),
     };
 
-    let shards = ShardPool::with_scrollback_limits(config.num_shards, config.scrollback_limits)?;
+    let abs_socket_path = if config.socket_path.is_absolute() {
+        config.socket_path.clone()
+    } else {
+        std::env::current_dir()
+            .map(|dir| dir.join(&config.socket_path))
+            .unwrap_or_else(|_| config.socket_path.clone())
+    };
+    let lifecycle = LifecycleBus::new();
+    let shards = ShardPool::with_options(
+        config.num_shards,
+        config.scrollback_limits,
+        abs_socket_path,
+        lifecycle.clone(),
+    )?;
 
     let std_listener = bind_unix_listener(&config.socket_path)
         .map_err(|err| io::Error::other(format!("failed to bind Unix socket: {err}")))?;
@@ -261,8 +280,10 @@ async fn init_daemon(
         terminals: RwLock::new(initial_terminals),
         manifest: Mutex::new(manifest),
         manifest_path: config.manifest_path,
+        manifest_exclude_env: config.manifest_exclude_env,
         metrics_path: config.metrics_path,
         shards,
+        lifecycle,
         max_frame_payload_len: config
             .max_frame_payload_len
             .clamp(MIN_FRAME_PAYLOAD_LEN, MAX_FRAME_PAYLOAD_LEN),
@@ -358,11 +379,52 @@ async fn serve_until_shutdown(
 
 async fn cleanup_daemon(state: Arc<DaemonState>, sock_path: &Path) {
     state.write_metrics_atomic();
-    // Gracefully terminate and reap all running child processes while leaving manifest intact on disk.
+    // Checkpoint live CWD and terminal dimensions into the manifest BEFORE terminating child
+    // processes so restorable descriptors reflect the latest working directory on restart.
     let handles: Vec<Arc<TerminalHandle>> = {
         let guard = state.terminals.read().unwrap_or_else(|e| e.into_inner());
         guard.values().cloned().collect()
     };
+    if state.manifest_path.is_some() && !handles.is_empty() {
+        let mut updates: Vec<(TerminalId, String, u16, u16)> = Vec::with_capacity(handles.len());
+        for handle in &handles {
+            let (tx, rx) = oneshot::channel();
+            if handle
+                .send_cmd(TerminalCmd::SnapshotLiveState { reply: tx })
+                .await
+                .is_ok()
+            {
+                if let Ok(Ok((cwd, cols, rows))) =
+                    tokio::time::timeout(Duration::from_millis(500), rx).await
+                {
+                    updates.push((handle.terminal_id, cwd, cols, rows));
+                }
+            }
+        }
+        if !updates.is_empty() {
+            let mut m = state.manifest.lock().unwrap_or_else(|e| e.into_inner());
+            let mut changed = false;
+            for (tid, cwd, cols, rows) in updates {
+                if let Some(desc) = m.terminals.iter_mut().find(|d| d.terminal_id == tid.0) {
+                    if !cwd.is_empty() && desc.cwd != cwd {
+                        desc.cwd = cwd;
+                        changed = true;
+                    }
+                    if desc.cols != cols || desc.rows != rows {
+                        desc.cols = cols;
+                        desc.rows = rows;
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                if let Err((_, detail)) = state.save_manifest_locked(&m) {
+                    eprintln!("hexomuxd: failed to checkpoint manifest on shutdown: {detail}");
+                }
+            }
+        }
+    }
+    // Gracefully terminate and reap all running child processes while leaving manifest intact on disk.
     for handle in handles {
         let (tx, rx) = oneshot::channel();
         if handle
@@ -690,7 +752,7 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
                         0,
                         Message::TerminalStateChanged {
                             terminal_ref,
-                            state: new_state,
+                            state: new_state.downgrade_for_caps(negotiated_caps),
                         },
                     )) {
                         Ok(()) => {
@@ -735,6 +797,7 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
 
     // Inbound reader loop
     let mut in_reassembler = FragmentReassembler::new();
+    let mut lifecycle_task: Option<tokio::task::JoinHandle<()>> = None;
     while !state.shutdown.load(Ordering::Relaxed) && !client_closed.load(Ordering::Relaxed) {
         let frame = match tokio::select! {
             res = read_frame_async(&mut reader, negotiated_max_frame) => res,
@@ -836,8 +899,13 @@ async fn handle_client(stream: UnixStream, state: Arc<DaemonState>) {
             &inbox,
             &ctrl_tx,
             &client_closed,
+            &mut lifecycle_task,
         )
         .await;
+    }
+
+    if let Some(t) = lifecycle_task.take() {
+        t.abort();
     }
 
     // Release per-terminal subscriber index entries & interactive ownership on disconnect
@@ -1471,6 +1539,7 @@ async fn handle_request(
     inbox: &Arc<ClientInbox>,
     ctrl_tx: &mpsc::Sender<CtrlItem>,
     client_closed: &Arc<AtomicBool>,
+    lifecycle_task: &mut Option<tokio::task::JoinHandle<()>>,
 ) {
     // Enforce capability gating strictly per Protocol v1 Section 6
     let req_cap = msg.required_capability();
@@ -1515,7 +1584,10 @@ async fn handle_request(
         }
 
         Message::TerminalList => {
-            let terminals = state.list_terminals();
+            let mut terminals = state.list_terminals();
+            for info in &mut terminals {
+                info.downgrade_for_caps(negotiated_caps);
+            }
             let _ = enqueue_ctrl(
                 ctrl_tx,
                 CtrlItem::Msg(request_id, Message::TerminalListResponse { terminals }),
@@ -1564,7 +1636,7 @@ async fn handle_request(
                 argv
             };
 
-            let (clean_env, labels) = split_labels_from_env(env);
+            let split = split_spawn_env(env, &state.manifest_exclude_env);
             let created_at_ms = unix_time_ms();
             let tid_raw = {
                 let mut m = state.manifest.lock().unwrap_or_else(|e| e.into_inner());
@@ -1576,24 +1648,24 @@ async fn handle_request(
             let spec = SpawnSpec {
                 argv: resolved_argv.clone(),
                 cwd: resolved_cwd.clone(),
-                env: clean_env.clone(),
-                labels: labels.clone(),
+                env: split.child_env,
+                labels: split.labels.clone(),
                 cols,
                 rows,
             };
 
             match state.shards.spawn_live(tid, inc, created_at_ms, spec).await {
                 Ok(handle) => {
-                    let info = handle.info();
+                    let mut info = handle.info();
                     let desc = TerminalDescriptor {
                         terminal_id: tid_raw,
                         incarnation: inc.0,
                         cwd: resolved_cwd,
                         argv: resolved_argv,
-                        env: clean_env,
+                        env: split.persisted_env,
                         cols,
                         rows,
-                        labels,
+                        labels: split.labels,
                         created_at_ms,
                     };
 
@@ -1603,6 +1675,9 @@ async fn handle_request(
                         state.save_manifest_locked(&m)
                     };
                     if let Err((code, detail)) = save_res {
+                        eprintln!(
+                            "hexomuxd: failed to persist manifest on create of terminal {tid_raw}: {detail}"
+                        );
                         let (c_tx, c_rx) = oneshot::channel();
                         let _ = handle
                             .send_cmd(TerminalCmd::Close {
@@ -1632,6 +1707,11 @@ async fn handle_request(
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(tid, handle);
 
+                    state
+                        .lifecycle
+                        .emit(LifecycleEvent::Created { info: info.clone() });
+
+                    info.downgrade_for_caps(negotiated_caps);
                     let _ = enqueue_ctrl(
                         ctrl_tx,
                         CtrlItem::Msg(request_id, Message::TerminalCreateResponse { info }),
@@ -1709,10 +1789,31 @@ async fn handle_request(
                     if let Some(sub_h) = inbox.remove_subscription(terminal_ref.terminal_id) {
                         sub_h.unregister_subscriber_inbox(client_id);
                     }
-                    {
+                    let save_res = {
                         let mut m = state.manifest.lock().unwrap_or_else(|e| e.into_inner());
                         m.remove(terminal_ref.terminal_id.0);
-                        let _ = state.save_manifest_locked(&m);
+                        state.save_manifest_locked(&m)
+                    };
+                    state
+                        .lifecycle
+                        .emit(LifecycleEvent::Closed { terminal_ref });
+                    if let Err((code, detail)) = save_res {
+                        eprintln!(
+                            "hexomuxd: failed to persist manifest on close of terminal {}: {detail}",
+                            terminal_ref.terminal_id.0
+                        );
+                        send_err(
+                            ctrl_tx,
+                            request_id,
+                            code,
+                            Some(terminal_ref),
+                            detail,
+                            state,
+                            client_closed,
+                            inbox,
+                        )
+                        .await;
+                        return;
                     }
                     let _ = enqueue_ctrl(
                         ctrl_tx,
@@ -1779,7 +1880,7 @@ async fn handle_request(
             };
 
             let cur_info = handle.info();
-            let (clean_env, new_labels) = split_labels_from_env(env);
+            let split = split_spawn_env(env, &state.manifest_exclude_env);
 
             let resolved_argv = if !argv.is_empty() {
                 argv
@@ -1801,21 +1902,24 @@ async fn handle_request(
                 }),
             };
 
-            let resolved_env = if !clean_env.is_empty() {
-                clean_env
+            let (resolved_child_env, resolved_persisted_env) = if !split.child_env.is_empty() {
+                (split.child_env, split.persisted_env)
             } else {
-                saved.as_ref().map(|d| d.env.clone()).unwrap_or_default()
+                let fallback = saved.as_ref().map(|d| d.env.clone()).unwrap_or_default();
+                let sanitized =
+                    filter_env_for_manifest(&fallback, &[], &state.manifest_exclude_env);
+                (fallback, sanitized)
             };
 
             let mut resolved_labels = saved.as_ref().map(|d| d.labels.clone()).unwrap_or_default();
-            for (k, v) in new_labels {
+            for (k, v) in split.labels {
                 resolved_labels.insert(k, v);
             }
 
             let spec = SpawnSpec {
                 argv: resolved_argv.clone(),
                 cwd: resolved_cwd.clone(),
-                env: resolved_env.clone(),
+                env: resolved_child_env,
                 labels: resolved_labels.clone(),
                 cols: cur_info.cols,
                 rows: cur_info.rows,
@@ -1845,26 +1949,49 @@ async fn handle_request(
             }
 
             match rx.await {
-                Ok(Ok(info)) => {
-                    {
+                Ok(Ok(mut info)) => {
+                    let save_res = {
                         let mut m = state.manifest.lock().unwrap_or_else(|e| e.into_inner());
                         let desc = TerminalDescriptor {
                             terminal_id: info.terminal_ref.terminal_id.0,
                             incarnation: info.terminal_ref.incarnation.0,
                             cwd: resolved_cwd,
                             argv: resolved_argv,
-                            env: resolved_env,
+                            env: resolved_persisted_env,
                             cols: info.cols,
                             rows: info.rows,
                             labels: resolved_labels,
                             created_at_ms: info.created_at_ms,
                         };
                         m.upsert(desc);
-                        let _ = state.save_manifest_locked(&m);
-                    }
+                        state.save_manifest_locked(&m)
+                    };
 
                     inbox.on_respawn(terminal_ref.terminal_id, info.terminal_ref.incarnation);
+                    state
+                        .lifecycle
+                        .emit(LifecycleEvent::Respawned { info: info.clone() });
 
+                    if let Err((code, detail)) = save_res {
+                        eprintln!(
+                            "hexomuxd: failed to persist manifest on respawn of terminal {}: {detail}",
+                            info.terminal_ref.terminal_id.0
+                        );
+                        send_err(
+                            ctrl_tx,
+                            request_id,
+                            code,
+                            Some(info.terminal_ref),
+                            detail,
+                            state,
+                            client_closed,
+                            inbox,
+                        )
+                        .await;
+                        return;
+                    }
+
+                    info.downgrade_for_caps(negotiated_caps);
                     let _ = enqueue_ctrl(
                         ctrl_tx,
                         CtrlItem::Msg(request_id, Message::TerminalRespawnResponse { info }),
@@ -2022,22 +2149,45 @@ async fn handle_request(
                 return;
             }
 
-            if let TerminalState::Exited { exit_code, signal } = cur_state {
-                let _ = enqueue_ctrl(
-                    ctrl_tx,
-                    CtrlItem::Msg(
-                        request_id,
-                        Message::TerminalWaitResponse {
-                            terminal_ref,
-                            status: WaitStatus::Exited { exit_code, signal },
-                        },
-                    ),
-                    state,
-                    client_closed,
-                    inbox,
-                )
-                .await;
-                return;
+            match cur_state {
+                TerminalState::Exited { exit_code, signal } => {
+                    let _ = enqueue_ctrl(
+                        ctrl_tx,
+                        CtrlItem::Msg(
+                            request_id,
+                            Message::TerminalWaitResponse {
+                                terminal_ref,
+                                status: WaitStatus::Exited { exit_code, signal },
+                            },
+                        ),
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
+                    return;
+                }
+                TerminalState::Restorable => {
+                    let _ = enqueue_ctrl(
+                        ctrl_tx,
+                        CtrlItem::Msg(
+                            request_id,
+                            Message::TerminalWaitResponse {
+                                terminal_ref,
+                                status: WaitStatus::Exited {
+                                    exit_code: None,
+                                    signal: None,
+                                },
+                            },
+                        ),
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
+                    return;
+                }
+                TerminalState::Running => {}
             }
 
             if timeout_ms == 0 {
@@ -2075,11 +2225,23 @@ async fn handle_request(
                                 ),
                             };
                         }
-                        if let TerminalState::Exited { exit_code, signal } = st {
-                            return Message::TerminalWaitResponse {
-                                terminal_ref,
-                                status: WaitStatus::Exited { exit_code, signal },
-                            };
+                        match st {
+                            TerminalState::Exited { exit_code, signal } => {
+                                return Message::TerminalWaitResponse {
+                                    terminal_ref,
+                                    status: WaitStatus::Exited { exit_code, signal },
+                                };
+                            }
+                            TerminalState::Restorable => {
+                                return Message::TerminalWaitResponse {
+                                    terminal_ref,
+                                    status: WaitStatus::Exited {
+                                        exit_code: None,
+                                        signal: None,
+                                    },
+                                };
+                            }
+                            TerminalState::Running => {}
                         }
                         if rx.changed().await.is_err() {
                             return Message::TerminalWaitResponse {
@@ -2170,12 +2332,29 @@ async fn handle_request(
             }
 
             let explicit_read_only = flags.is_read_only();
+            let take_ownership = flags.takes_ownership();
+            if take_ownership && (explicit_read_only || priority != SubscriptionPriority::High) {
+                send_err(
+                    ctrl_tx,
+                    request_id,
+                    ErrorCode::InvalidArgument,
+                    Some(tref),
+                    "TAKE_OWNERSHIP requires priority = High and cannot be combined with READ_ONLY"
+                        .into(),
+                    state,
+                    client_closed,
+                    inbox,
+                )
+                .await;
+                return;
+            }
             let request_interactive = priority == SubscriptionPriority::High && !explicit_read_only;
             let (own_tx, own_rx) = oneshot::channel();
             if let Err((code, detail)) = handle
                 .send_cmd(TerminalCmd::RegisterSubscriber {
                     client_id,
                     request_interactive,
+                    take_ownership,
                     reply: own_tx,
                 })
                 .await
@@ -2233,7 +2412,8 @@ async fn handle_request(
                             Ok(SequencedTerminalEvent {
                                 terminal_ref,
                                 event_seq,
-                                event,
+                                mut event,
+                                owner_client_id,
                             }) => {
                                 if ev_closed.load(Ordering::Relaxed) {
                                     break;
@@ -2241,6 +2421,14 @@ async fn handle_request(
                                 let req_cap = event.required_capability();
                                 if !req_cap.is_empty() && !negotiated_caps.contains(req_cap) {
                                     continue;
+                                }
+                                if let TerminalEvent::OwnershipChanged {
+                                    owner_connected,
+                                    ref mut is_owner,
+                                } = event
+                                {
+                                    *is_owner =
+                                        owner_connected && owner_client_id == Some(client_id);
                                 }
                                 match ev_tx.try_send(CtrlItem::Msg(
                                     0,
@@ -2427,6 +2615,7 @@ async fn handle_request(
                 .send_cmd(TerminalCmd::RegisterSubscriber {
                     client_id,
                     request_interactive,
+                    take_ownership: false,
                     reply: own_tx,
                 })
                 .await;
@@ -2717,6 +2906,266 @@ async fn handle_request(
                     cell_height_px,
                     reply,
                 },
+            )
+            .await;
+        }
+
+        Message::TerminalDescribe {
+            terminal_id,
+            incarnation,
+        } => {
+            let Some(handle) = state.get_terminal(terminal_id) else {
+                send_err(
+                    ctrl_tx,
+                    request_id,
+                    ErrorCode::TerminalNotFound,
+                    None,
+                    format!("terminal {} not found", terminal_id.0),
+                    state,
+                    client_closed,
+                    inbox,
+                )
+                .await;
+                return;
+            };
+            let (tx, rx) = oneshot::channel();
+            if let Err((code, detail)) = handle
+                .send_cmd(TerminalCmd::Describe {
+                    expected_inc: incarnation,
+                    reply: tx,
+                })
+                .await
+            {
+                send_err(
+                    ctrl_tx,
+                    request_id,
+                    code,
+                    None,
+                    detail,
+                    state,
+                    client_closed,
+                    inbox,
+                )
+                .await;
+                return;
+            }
+            match rx.await {
+                Ok(Ok(mut details)) => {
+                    details.downgrade_for_caps(negotiated_caps);
+                    let _ = enqueue_ctrl(
+                        ctrl_tx,
+                        CtrlItem::Msg(request_id, Message::TerminalDescribeResponse { details }),
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
+                }
+                Ok(Err((code, detail))) => {
+                    send_err(
+                        ctrl_tx,
+                        request_id,
+                        code,
+                        Some(handle.current_ref()),
+                        detail,
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    send_err(
+                        ctrl_tx,
+                        request_id,
+                        ErrorCode::TerminalNotFound,
+                        None,
+                        format!("terminal {} closed", terminal_id.0),
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        Message::TerminalSetLabels {
+            terminal_id,
+            incarnation,
+            replace,
+            set,
+            remove,
+        } => {
+            let Some(handle) = state.get_terminal(terminal_id) else {
+                send_err(
+                    ctrl_tx,
+                    request_id,
+                    ErrorCode::TerminalNotFound,
+                    None,
+                    format!("terminal {} not found", terminal_id.0),
+                    state,
+                    client_closed,
+                    inbox,
+                )
+                .await;
+                return;
+            };
+            let (tx, rx) = oneshot::channel();
+            if let Err((code, detail)) = handle
+                .send_cmd(TerminalCmd::SetLabels {
+                    expected_inc: incarnation,
+                    replace,
+                    set,
+                    remove,
+                    reply: tx,
+                })
+                .await
+            {
+                send_err(
+                    ctrl_tx,
+                    request_id,
+                    code,
+                    None,
+                    detail,
+                    state,
+                    client_closed,
+                    inbox,
+                )
+                .await;
+                return;
+            }
+            match rx.await {
+                Ok(Ok(updated_labels)) => {
+                    let save_res = {
+                        let mut m = state.manifest.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(desc) = m
+                            .terminals
+                            .iter_mut()
+                            .find(|d| d.terminal_id == terminal_id.0)
+                        {
+                            desc.labels = updated_labels;
+                            state.save_manifest_locked(&m)
+                        } else {
+                            Ok(())
+                        }
+                    };
+                    if let Err((code, detail)) = save_res {
+                        eprintln!(
+                            "hexomuxd: failed to persist manifest on set_labels of terminal {}: {detail}",
+                            terminal_id.0
+                        );
+                        send_err(
+                            ctrl_tx,
+                            request_id,
+                            code,
+                            Some(handle.current_ref()),
+                            detail,
+                            state,
+                            client_closed,
+                            inbox,
+                        )
+                        .await;
+                        return;
+                    }
+                    let _ = enqueue_ctrl(
+                        ctrl_tx,
+                        CtrlItem::Msg(request_id, Message::Ok),
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
+                }
+                Ok(Err((code, detail))) => {
+                    send_err(
+                        ctrl_tx,
+                        request_id,
+                        code,
+                        Some(handle.current_ref()),
+                        detail,
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    send_err(
+                        ctrl_tx,
+                        request_id,
+                        ErrorCode::TerminalNotFound,
+                        None,
+                        format!("terminal {} closed", terminal_id.0),
+                        state,
+                        client_closed,
+                        inbox,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        Message::SubscribeLifecycle => {
+            if lifecycle_task.is_none() {
+                let mut lc_rx = state.lifecycle.subscribe();
+                let lc_ctrl_tx = ctrl_tx.clone();
+                let lc_closed = Arc::clone(client_closed);
+                let lc_inbox = Arc::clone(inbox);
+                let lc_budget = Arc::clone(&state.budget);
+                *lifecycle_task = Some(tokio::spawn(async move {
+                    loop {
+                        match lc_rx.recv().await {
+                            Ok(SequencedLifecycleEvent { seq, mut event }) => {
+                                if lc_closed.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                event.downgrade_for_caps(negotiated_caps);
+                                match lc_ctrl_tx.try_send(CtrlItem::Msg(
+                                    0,
+                                    Message::LifecycleEvent { seq, event },
+                                )) {
+                                    Ok(()) => {
+                                        let depth = lc_ctrl_tx
+                                            .max_capacity()
+                                            .saturating_sub(lc_ctrl_tx.capacity());
+                                        lc_budget.record_ctrl_queue_len(depth);
+                                    }
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        lc_budget.record_stalled_disconnect();
+                                        lc_closed.store(true, Ordering::SeqCst);
+                                        lc_inbox.wake();
+                                        break;
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => break,
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }));
+            }
+            let _ = enqueue_ctrl(
+                ctrl_tx,
+                CtrlItem::Msg(request_id, Message::Ok),
+                state,
+                client_closed,
+                inbox,
+            )
+            .await;
+        }
+
+        Message::UnsubscribeLifecycle => {
+            if let Some(t) = lifecycle_task.take() {
+                t.abort();
+            }
+            let _ = enqueue_ctrl(
+                ctrl_tx,
+                CtrlItem::Msg(request_id, Message::Ok),
+                state,
+                client_closed,
+                inbox,
             )
             .await;
         }

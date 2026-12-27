@@ -411,6 +411,10 @@ pub struct VtStepOutput {
     pub pty_replies: Vec<Vec<u8>>,
     /// Ordered one-shot terminal events produced by this chunk (never replayed on resync).
     pub events: Vec<TerminalEvent>,
+    /// Latest terminal title reported via OSC 0 / OSC 2 in this chunk, if any.
+    pub title_changed: Option<String>,
+    /// Latest working directory reported via OSC 7 / OSC 9;9 / OSC 1337 in this chunk, if any.
+    pub pwd_changed: Option<String>,
     /// Whether the visible grid, cursor, modes, title, or scrollback count changed.
     pub grid_changed: bool,
     /// Whether DEC mode 2026 synchronized output is currently holding publication.
@@ -588,9 +592,15 @@ impl VtEngine {
                         percent,
                     });
                 }
-                VtEvent::TitleChanged(_)
-                | VtEvent::PwdChanged(_)
-                | VtEvent::DesktopNotification { .. } => {}
+                VtEvent::TitleChanged(raw_title) => {
+                    out.title_changed = Some(truncate_utf8(&raw_title, MAX_TITLE_LEN));
+                }
+                VtEvent::PwdChanged(raw_pwd) => {
+                    if let Some(parsed) = crate::proc_info::parse_osc7_cwd(&raw_pwd) {
+                        out.pwd_changed = Some(parsed);
+                    }
+                }
+                VtEvent::DesktopNotification { .. } => {}
             }
         }
 

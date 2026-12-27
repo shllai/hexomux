@@ -37,7 +37,7 @@ fn fixtures_dir() -> PathBuf {
 fn golden_fixtures_match_disk_and_pass_all_invariants() {
     let dir = fixtures_dir();
     let specs = build_all_fixtures().expect("generate fixtures");
-    assert_eq!(specs.len(), 7);
+    assert_eq!(specs.len(), 8);
 
     for spec in &specs {
         let on_disk = std::fs::read(dir.join(spec.name))
@@ -155,6 +155,27 @@ fn golden_fixtures_match_disk_and_pass_all_invariants() {
                 assert!(summary.fragmented_frames >= 3);
                 assert_eq!(summary.terminal_refs_seen, 2);
                 assert_eq!(summary.events, 6);
+            }
+            "metadata_ownership_and_lifecycle.hmx" => {
+                assert_eq!(summary.snapshots, 1);
+                assert_eq!(summary.events, 2);
+                let has_restorable = msgs.iter().any(|(_, m)| {
+                    matches!(
+                        m,
+                        Message::TerminalListResponse { terminals }
+                            if terminals.iter().any(|t| t.state == TerminalState::Restorable)
+                    )
+                });
+                let has_describe = msgs
+                    .iter()
+                    .any(|(_, m)| matches!(m, Message::TerminalDescribeResponse { .. }));
+                let lifecycle_count = msgs
+                    .iter()
+                    .filter(|(_, m)| matches!(m, Message::LifecycleEvent { .. }))
+                    .count();
+                assert!(has_restorable);
+                assert!(has_describe);
+                assert_eq!(lifecycle_count, 6);
             }
             other => panic!("unexpected fixture {other}"),
         }

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::error::ProtocolError;
 use crate::wire::{WireReader, WireWriter};
 
@@ -29,6 +31,14 @@ pub const MAX_ARG_STR_LEN: usize = 4096;
 pub const MAX_ENV_COUNT: usize = 256;
 /// Maximum number of terminals returned in one `TERMINAL_LIST_RESPONSE`.
 pub const MAX_TERMINAL_LIST_LEN: usize = 4096;
+/// Maximum number of labels stored on a single terminal.
+pub const MAX_LABELS_COUNT: usize = 128;
+/// Maximum UTF-8 byte length of a label key.
+pub const MAX_LABEL_KEY_LEN: usize = 128;
+/// Maximum UTF-8 byte length of a label value.
+pub const MAX_LABEL_VAL_LEN: usize = 1024;
+/// Maximum UTF-8 byte length of a process `comm` short name.
+pub const MAX_COMM_LEN: usize = 256;
 
 /// Opaque terminal identifier assigned by the server.
 ///
@@ -101,9 +111,17 @@ impl Capabilities {
     pub const SYNCHRONIZED_OUTPUT: Self = Self(1 << 9);
     /// Per-subscription priority & FPS pacing (`SET_PRIORITY`).
     pub const PRIORITY_SCHEDULING: Self = Self(1 << 10);
+    /// Distinct `TerminalState::Restorable` (`tag = 2`) for manifest-reloaded terminals.
+    pub const RESTORABLE_STATE: Self = Self(1 << 11);
+    /// Live terminal metadata (`TERMINAL_DESCRIBE`, `TERMINAL_SET_LABELS`).
+    pub const TERMINAL_METADATA: Self = Self(1 << 12);
+    /// Explicit interactive ownership takeover (`SubscribeFlags::TAKE_OWNERSHIP`, `OwnershipChanged`).
+    pub const OWNERSHIP_TAKEOVER: Self = Self(1 << 13);
+    /// Global daemon lifecycle push stream (`SUBSCRIBE_LIFECYCLE`, `UNSUBSCRIBE_LIFECYCLE`, `LIFECYCLE_EVENT`).
+    pub const LIFECYCLE_EVENTS: Self = Self(1 << 14);
 
-    /// All capabilities defined in Wire Protocol v1.
-    pub const ALL_V1: Self = Self(
+    /// Original baseline Protocol v1 capabilities (bits `0..=10`), before SHL-103 extensions.
+    pub const V1_BASE: Self = Self(
         Self::FRAGMENTATION.0
             | Self::SCROLLBACK.0
             | Self::EVENTS_MOUSE.0
@@ -115,6 +133,15 @@ impl Capabilities {
             | Self::KITTY_KEYBOARD.0
             | Self::SYNCHRONIZED_OUTPUT.0
             | Self::PRIORITY_SCHEDULING.0,
+    );
+
+    /// All capabilities defined in Wire Protocol v1.
+    pub const ALL_V1: Self = Self(
+        Self::V1_BASE.0
+            | Self::RESTORABLE_STATE.0
+            | Self::TERMINAL_METADATA.0
+            | Self::OWNERSHIP_TAKEOVER.0
+            | Self::LIFECYCLE_EVENTS.0,
     );
 
     pub const fn union(self, other: Self) -> Self {
@@ -142,9 +169,27 @@ pub enum TerminalState {
         exit_code: Option<i32>,
         signal: Option<u32>,
     },
+    /// Loaded from durable manifest on daemon restart and awaiting explicit `TERMINAL_RESPAWN`
+    /// (never auto-launched on boot). Capability-gated by `CAP_RESTORABLE_STATE` (`tag = 2`).
+    Restorable,
 }
 
 impl TerminalState {
+    /// Downgrade `TerminalState::Restorable` to `Exited { exit_code: None, signal: None }` when
+    /// sending to a legacy client that did not negotiate `CAP_RESTORABLE_STATE`.
+    pub const fn downgrade_for_caps(self, negotiated_caps: Capabilities) -> Self {
+        if matches!(self, Self::Restorable)
+            && !negotiated_caps.contains(Capabilities::RESTORABLE_STATE)
+        {
+            Self::Exited {
+                exit_code: None,
+                signal: None,
+            }
+        } else {
+            self
+        }
+    }
+
     pub(crate) fn encode(&self, w: &mut WireWriter) {
         match *self {
             Self::Running => w.write_u8(0),
@@ -165,6 +210,7 @@ impl TerminalState {
                     None => w.write_bool(false),
                 }
             }
+            Self::Restorable => w.write_u8(2),
         }
     }
 
@@ -184,6 +230,7 @@ impl TerminalState {
                 };
                 Ok(Self::Exited { exit_code, signal })
             }
+            2 => Ok(Self::Restorable),
             other => Err(ProtocolError::InvalidValue {
                 field: "terminal_state",
                 detail: format!("unknown tag {other}"),
@@ -204,6 +251,11 @@ pub struct TerminalInfo {
 }
 
 impl TerminalInfo {
+    /// Downgrade capability-gated fields (such as `TerminalState::Restorable`) for clients that
+    /// did not negotiate the corresponding capability bit.
+    pub fn downgrade_for_caps(&mut self, negotiated_caps: Capabilities) {
+        self.state = self.state.downgrade_for_caps(negotiated_caps);
+    }
     pub(crate) fn encode(&self, w: &mut WireWriter) -> Result<(), ProtocolError> {
         validate_grid_dims(self.cols, self.rows)?;
         self.terminal_ref.encode(w);
@@ -394,7 +446,13 @@ impl SubscribeFlags {
     pub const INCLUDE_EVENTS: u16 = 0x0002;
     /// Subscribe strictly as a read-only observer (never acquires interactive ownership or resizes).
     pub const READ_ONLY: u16 = 0x0004;
-    const KNOWN_MASK: u16 = Self::REQUEST_INITIAL_SNAPSHOT | Self::INCLUDE_EVENTS | Self::READ_ONLY;
+    /// Explicitly claim interactive ownership from any currently attached owner (requires
+    /// `CAP_OWNERSHIP_TAKEOVER`, `priority = High`, and `!READ_ONLY`).
+    pub const TAKE_OWNERSHIP: u16 = 0x0008;
+    const KNOWN_MASK: u16 = Self::REQUEST_INITIAL_SNAPSHOT
+        | Self::INCLUDE_EVENTS
+        | Self::READ_ONLY
+        | Self::TAKE_OWNERSHIP;
 
     pub const fn requests_snapshot(self) -> bool {
         (self.0 & Self::REQUEST_INITIAL_SNAPSHOT) != 0
@@ -406,6 +464,10 @@ impl SubscribeFlags {
 
     pub const fn is_read_only(self) -> bool {
         (self.0 & Self::READ_ONLY) != 0
+    }
+
+    pub const fn takes_ownership(self) -> bool {
+        (self.0 & Self::TAKE_OWNERSHIP) != 0
     }
 
     pub fn validate(self) -> Result<(), ProtocolError> {
@@ -1375,6 +1437,14 @@ pub enum TerminalEvent {
         tracking: MouseTrackingMode,
         sgr_encoding: bool,
     },
+    /// Interactive ownership on this terminal changed (acquired, taken over, or released).
+    /// Gated by `CAP_OWNERSHIP_TAKEOVER`.
+    OwnershipChanged {
+        /// `true` if any client currently holds interactive ownership on this terminal.
+        owner_connected: bool,
+        /// `true` if the receiving client is the active interactive owner.
+        is_owner: bool,
+    },
 }
 
 impl TerminalEvent {
@@ -1386,6 +1456,7 @@ impl TerminalEvent {
             Self::HyperlinkDefine { .. } => Capabilities::EVENTS_HYPERLINKS,
             Self::FocusChanged { .. } => Capabilities::EVENTS_FOCUS,
             Self::MouseModeChanged { .. } => Capabilities::EVENTS_MOUSE,
+            Self::OwnershipChanged { .. } => Capabilities::OWNERSHIP_TAKEOVER,
         }
     }
 
@@ -1436,6 +1507,20 @@ impl TerminalEvent {
                 w.write_u8(*tracking as u8);
                 w.write_bool(*sgr_encoding);
             }
+            Self::OwnershipChanged {
+                owner_connected,
+                is_owner,
+            } => {
+                if *is_owner && !*owner_connected {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "ownership_changed",
+                        detail: "is_owner cannot be true when owner_connected is false".into(),
+                    });
+                }
+                w.write_u8(7);
+                w.write_bool(*owner_connected);
+                w.write_bool(*is_owner);
+            }
         }
         Ok(())
     }
@@ -1482,6 +1567,20 @@ impl TerminalEvent {
                 tracking: MouseTrackingMode::from_u8(r.read_u8()?)?,
                 sgr_encoding: r.read_bool("mouse.sgr_encoding")?,
             }),
+            7 => {
+                let owner_connected = r.read_bool("ownership.owner_connected")?;
+                let is_owner = r.read_bool("ownership.is_owner")?;
+                if is_owner && !owner_connected {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "ownership_changed",
+                        detail: "is_owner cannot be true when owner_connected is false".into(),
+                    });
+                }
+                Ok(Self::OwnershipChanged {
+                    owner_connected,
+                    is_owner,
+                })
+            }
             other => Err(ProtocolError::InvalidValue {
                 field: "terminal_event",
                 detail: format!("unknown event tag {other}"),
@@ -1607,6 +1706,304 @@ impl ScrollbackPageFlags {
             });
         }
         Ok(())
+    }
+}
+
+/// Rich live metadata returned by `TERMINAL_DESCRIBE_RESPONSE` (`CAP_TERMINAL_METADATA`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalDetails {
+    pub info: TerminalInfo,
+    /// Live working directory (resolved via OSC 7 + OS process lookup, falling back to spawn cwd).
+    pub cwd: String,
+    /// OS PID of the spawned child process (`None` when exited or restorable).
+    pub shell_pid: Option<u32>,
+    /// OS PID of the foreground process group on the PTY (`None` when exited/restorable or unavailable).
+    pub foreground_pid: Option<u32>,
+    /// Short executable name (`comm`) of the foreground process (`None` if unavailable).
+    pub foreground_comm: Option<String>,
+    /// Spawn argv of the terminal.
+    pub argv: Vec<String>,
+    /// Mutable key-value string labels stored on this terminal.
+    pub labels: BTreeMap<String, String>,
+    /// `true` if an active interactive owner is currently attached to this terminal.
+    pub owner_connected: bool,
+    /// Total number of currently subscribed viewers (owner + read-only observers).
+    pub subscriber_count: u32,
+}
+
+impl TerminalDetails {
+    pub fn downgrade_for_caps(&mut self, negotiated_caps: Capabilities) {
+        self.info.downgrade_for_caps(negotiated_caps);
+    }
+
+    pub(crate) fn encode(&self, w: &mut WireWriter) -> Result<(), ProtocolError> {
+        self.info.encode(w)?;
+        w.write_str_u16("details.cwd", &self.cwd, MAX_ARG_STR_LEN)?;
+        match self.shell_pid {
+            Some(pid) => {
+                w.write_bool(true);
+                w.write_u32(pid);
+            }
+            None => w.write_bool(false),
+        }
+        match self.foreground_pid {
+            Some(pid) => {
+                w.write_bool(true);
+                w.write_u32(pid);
+            }
+            None => w.write_bool(false),
+        }
+        w.write_opt_str_u16(
+            "details.foreground_comm",
+            self.foreground_comm.as_deref(),
+            MAX_COMM_LEN,
+        )?;
+        if self.argv.len() > MAX_ARGV_COUNT {
+            return Err(ProtocolError::LimitExceeded {
+                field: "details.argv",
+                len: self.argv.len(),
+                max: MAX_ARGV_COUNT,
+            });
+        }
+        w.write_u16(self.argv.len() as u16);
+        for arg in &self.argv {
+            w.write_str_u16("details.argv[]", arg, MAX_ARG_STR_LEN)?;
+        }
+        encode_labels_map(w, &self.labels)?;
+        w.write_bool(self.owner_connected);
+        w.write_u32(self.subscriber_count);
+        Ok(())
+    }
+
+    pub(crate) fn decode(r: &mut WireReader<'_>) -> Result<Self, ProtocolError> {
+        let info = TerminalInfo::decode(r)?;
+        let cwd = r.read_str_u16("details.cwd", MAX_ARG_STR_LEN)?;
+        let shell_pid = if r.read_bool("details.has_shell_pid")? {
+            Some(r.read_u32()?)
+        } else {
+            None
+        };
+        let foreground_pid = if r.read_bool("details.has_foreground_pid")? {
+            Some(r.read_u32()?)
+        } else {
+            None
+        };
+        let foreground_comm = r.read_opt_str_u16("details.foreground_comm", MAX_COMM_LEN)?;
+        let argc = usize::from(r.read_u16()?);
+        if argc > MAX_ARGV_COUNT {
+            return Err(ProtocolError::LimitExceeded {
+                field: "details.argv",
+                len: argc,
+                max: MAX_ARGV_COUNT,
+            });
+        }
+        let mut argv = Vec::with_capacity(argc);
+        for _ in 0..argc {
+            argv.push(r.read_str_u16("details.argv[]", MAX_ARG_STR_LEN)?);
+        }
+        let labels = decode_labels_map(r)?;
+        let owner_connected = r.read_bool("details.owner_connected")?;
+        let subscriber_count = r.read_u32()?;
+        Ok(Self {
+            info,
+            cwd,
+            shell_pid,
+            foreground_pid,
+            foreground_comm,
+            argv,
+            labels,
+            owner_connected,
+            subscriber_count,
+        })
+    }
+}
+
+pub(crate) fn encode_labels_map(
+    w: &mut WireWriter,
+    labels: &BTreeMap<String, String>,
+) -> Result<(), ProtocolError> {
+    if labels.len() > MAX_LABELS_COUNT {
+        return Err(ProtocolError::LimitExceeded {
+            field: "labels",
+            len: labels.len(),
+            max: MAX_LABELS_COUNT,
+        });
+    }
+    w.write_u16(labels.len() as u16);
+    for (k, v) in labels {
+        if k.is_empty() {
+            return Err(ProtocolError::InvalidValue {
+                field: "labels.key",
+                detail: "label key must be non-empty".into(),
+            });
+        }
+        w.write_str_u16("labels.key", k, MAX_LABEL_KEY_LEN)?;
+        w.write_str_u16("labels.val", v, MAX_LABEL_VAL_LEN)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn decode_labels_map(
+    r: &mut WireReader<'_>,
+) -> Result<BTreeMap<String, String>, ProtocolError> {
+    let count = usize::from(r.read_u16()?);
+    if count > MAX_LABELS_COUNT {
+        return Err(ProtocolError::LimitExceeded {
+            field: "labels",
+            len: count,
+            max: MAX_LABELS_COUNT,
+        });
+    }
+    let mut labels = BTreeMap::new();
+    for _ in 0..count {
+        let k = r.read_str_u16("labels.key", MAX_LABEL_KEY_LEN)?;
+        if k.is_empty() {
+            return Err(ProtocolError::InvalidValue {
+                field: "labels.key",
+                detail: "label key must be non-empty".into(),
+            });
+        }
+        let v = r.read_str_u16("labels.val", MAX_LABEL_VAL_LEN)?;
+        labels.insert(k, v);
+    }
+    Ok(labels)
+}
+
+/// Global daemon lifecycle push event delivered via `LIFECYCLE_EVENT` (`CAP_LIFECYCLE_EVENTS`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LifecycleEvent {
+    Created {
+        info: TerminalInfo,
+    },
+    Respawned {
+        info: TerminalInfo,
+    },
+    Exited {
+        terminal_ref: TerminalRef,
+        exit_code: Option<i32>,
+        signal: Option<u32>,
+    },
+    Closed {
+        terminal_ref: TerminalRef,
+    },
+    TitleChanged {
+        terminal_ref: TerminalRef,
+        title: String,
+    },
+    CwdChanged {
+        terminal_ref: TerminalRef,
+        cwd: String,
+    },
+}
+
+impl LifecycleEvent {
+    pub fn downgrade_for_caps(&mut self, negotiated_caps: Capabilities) {
+        match self {
+            Self::Created { info } | Self::Respawned { info } => {
+                info.downgrade_for_caps(negotiated_caps);
+            }
+            Self::Exited { .. }
+            | Self::Closed { .. }
+            | Self::TitleChanged { .. }
+            | Self::CwdChanged { .. } => {}
+        }
+    }
+
+    pub(crate) fn encode(&self, w: &mut WireWriter) -> Result<(), ProtocolError> {
+        match self {
+            Self::Created { info } => {
+                w.write_u8(1);
+                info.encode(w)?;
+            }
+            Self::Respawned { info } => {
+                w.write_u8(2);
+                info.encode(w)?;
+            }
+            Self::Exited {
+                terminal_ref,
+                exit_code,
+                signal,
+            } => {
+                w.write_u8(3);
+                terminal_ref.encode(w);
+                match exit_code {
+                    Some(c) => {
+                        w.write_bool(true);
+                        w.write_i32(*c);
+                    }
+                    None => w.write_bool(false),
+                }
+                match signal {
+                    Some(s) => {
+                        w.write_bool(true);
+                        w.write_u32(*s);
+                    }
+                    None => w.write_bool(false),
+                }
+            }
+            Self::Closed { terminal_ref } => {
+                w.write_u8(4);
+                terminal_ref.encode(w);
+            }
+            Self::TitleChanged {
+                terminal_ref,
+                title,
+            } => {
+                w.write_u8(5);
+                terminal_ref.encode(w);
+                w.write_str_u16("lifecycle.title", title, MAX_TITLE_LEN)?;
+            }
+            Self::CwdChanged { terminal_ref, cwd } => {
+                w.write_u8(6);
+                terminal_ref.encode(w);
+                w.write_str_u16("lifecycle.cwd", cwd, MAX_ARG_STR_LEN)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn decode(r: &mut WireReader<'_>) -> Result<Self, ProtocolError> {
+        match r.read_u8()? {
+            1 => Ok(Self::Created {
+                info: TerminalInfo::decode(r)?,
+            }),
+            2 => Ok(Self::Respawned {
+                info: TerminalInfo::decode(r)?,
+            }),
+            3 => {
+                let terminal_ref = TerminalRef::decode(r)?;
+                let exit_code = if r.read_bool("lifecycle.exit_code_present")? {
+                    Some(r.read_i32()?)
+                } else {
+                    None
+                };
+                let signal = if r.read_bool("lifecycle.signal_present")? {
+                    Some(r.read_u32()?)
+                } else {
+                    None
+                };
+                Ok(Self::Exited {
+                    terminal_ref,
+                    exit_code,
+                    signal,
+                })
+            }
+            4 => Ok(Self::Closed {
+                terminal_ref: TerminalRef::decode(r)?,
+            }),
+            5 => Ok(Self::TitleChanged {
+                terminal_ref: TerminalRef::decode(r)?,
+                title: r.read_str_u16("lifecycle.title", MAX_TITLE_LEN)?,
+            }),
+            6 => Ok(Self::CwdChanged {
+                terminal_ref: TerminalRef::decode(r)?,
+                cwd: r.read_str_u16("lifecycle.cwd", MAX_ARG_STR_LEN)?,
+            }),
+            other => Err(ProtocolError::InvalidValue {
+                field: "lifecycle_event",
+                detail: format!("unknown lifecycle event tag {other}"),
+            }),
+        }
     }
 }
 

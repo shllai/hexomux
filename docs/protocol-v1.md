@@ -137,7 +137,11 @@ Rules:
 | `1 << 8` | `CAP_KITTY_KEYBOARD` | Extended keyboard protocol mode hints |
 | `1 << 9` | `CAP_SYNCHRONIZED_OUTPUT` | DEC mode 2026 synchronized output hints |
 | `1 << 10` | `CAP_PRIORITY_SCHEDULING` | Per-subscription priority & FPS pacing (`SET_PRIORITY`) |
-| `1 << 11..63` | Reserved | Masked out by intersection if unrecognized |
+| `1 << 11` | `CAP_RESTORABLE_STATE` | Distinct `TerminalState::Restorable` (`tag = 2`) for manifest-reloaded terminals |
+| `1 << 12` | `CAP_TERMINAL_METADATA` | Live metadata (`TERMINAL_DESCRIBE`, `TERMINAL_SET_LABELS`) |
+| `1 << 13` | `CAP_OWNERSHIP_TAKEOVER` | Explicit interactive takeover (`SubscribeFlags::TAKE_OWNERSHIP`) & `OwnershipChanged` event |
+| `1 << 14` | `CAP_LIFECYCLE_EVENTS` | Global daemon lifecycle push stream (`SUBSCRIBE_LIFECYCLE`, `UNSUBSCRIBE_LIFECYCLE`, `LIFECYCLE_EVENT`) |
+| `1 << 15..63` | Reserved | Masked out by intersection if unrecognized |
 
 ---
 
@@ -146,8 +150,10 @@ Rules:
 ### Common Compound Types
 
 - **`TerminalRef` (16 bytes):** `terminal_id: u64`, `incarnation: u64`
-- **`TerminalState`:** `0` (`Running`) | `1` (`Exited { exit_code: Option<i32>, signal: Option<u32> }`)
+- **`TerminalState`:** `0` (`Running`) | `1` (`Exited { exit_code: Option<i32>, signal: Option<u32> }`) | `2` (`Restorable` — manifest-reloaded terminal awaiting explicit `TERMINAL_RESPAWN`; gated by `CAP_RESTORABLE_STATE`, downgraded to `Exited { exit_code: None, signal: None }` for clients that do not negotiate `CAP_RESTORABLE_STATE`)
 - **`TerminalInfo`:** `terminal_ref: TerminalRef`, `cols: u16`, `rows: u16`, `state: TerminalState`, `title: str_u16`, `created_at_ms: u64`
+
+**PTY Self-Identity Environment Injection:** Servers authoritatively inject `HEXOMUX_TERMINAL_ID`, `HEXOMUX_INCARNATION`, and `HEXOMUX_SOCKET` into every spawned and respawned PTY process so in-terminal tools self-locate unambiguously across per-workspace `hexomuxd` instances. Caller-supplied values for these keys are ignored, and they are never persisted in `manifest.json`. Ephemeral/secret environment variables (marked via `HEXOMUX_EPHEMERAL_ENV=K1,K2` or `*`, matching well-known secret key suffixes, or matching daemon `--manifest-exclude-env` patterns) are delivered to the child PTY but excluded from persisted manifest descriptors.
 
 ### 7.1 Session & Control (`0x0001..=0x0006`)
 
@@ -180,7 +186,7 @@ Rules:
 
 | Opcode | Name | Dir | Payload Fields |
 | --- | --- | --- | --- |
-| `0x0201` | `SUBSCRIBE` | C→S | `terminal_id: u64`, `incarnation: Option<u64>`, `priority: u8` (`0=High, 1=Normal, 2=Low, 3=Paused`), `max_fps: u16` (`0`=default), `flags: u16` (`0x1=REQUEST_INITIAL_SNAPSHOT`, `0x2=INCLUDE_EVENTS`, `0x4=READ_ONLY`) |
+| `0x0201` | `SUBSCRIBE` | C→S | `terminal_id: u64`, `incarnation: Option<u64>`, `priority: u8` (`0=High, 1=Normal, 2=Low, 3=Paused`), `max_fps: u16` (`0`=default), `flags: u16` (`0x1=REQUEST_INITIAL_SNAPSHOT`, `0x2=INCLUDE_EVENTS`, `0x4=READ_ONLY`, `0x8=TAKE_OWNERSHIP`) |
 | `0x0202` | `SUBSCRIBE_RESPONSE` | S→C | `terminal_ref: TerminalRef`, `priority: u8`, `effective_max_fps: u16` |
 | `0x0203` | `UNSUBSCRIBE` | C→S | `terminal_id: u64` |
 | `0x0204` | `RESYNC` | C→S | `terminal_ref: TerminalRef`, `last_seen_seq: u64` *(server replies `OK` + atomic `GRID_SNAPSHOT`)* |
@@ -238,6 +244,7 @@ Rules:
 **Interactive Ownership & Safe Resize Rules:**
 - Each terminal allows at most **one active interactive owner** and unlimited **read-only observers**.
 - Subscribing with `priority = High` and without `READ_ONLY` (`0x0004`) acquires interactive ownership if the terminal currently has no owner; otherwise the subscriber is admitted as a read-only observer (reflected by a downgraded `priority` in `SUBSCRIBE_RESPONSE`).
+- Subscribing with `TAKE_OWNERSHIP` (`0x0008`, requires `CAP_OWNERSHIP_TAKEOVER`, `priority = High`, and `!READ_ONLY`) explicitly transfers interactive ownership from any currently attached owner to the caller, demoting the previous owner to a read-only observer (`priority = Normal`) and emitting `TerminalEvent::OwnershipChanged` to subscribed `INCLUDE_EVENTS` viewers. Combining `TAKE_OWNERSHIP` with `READ_ONLY` or `priority != High` fails with `ErrorCode::InvalidArgument`; using it without `CAP_OWNERSHIP_TAKEOVER` fails with `ErrorCode::CapabilityNotNegotiated`.
 - Subscribing with `READ_ONLY` (`0x0004`) or `priority != High` always subscribes as a read-only observer and never acquires interactive ownership.
 - Servers recheck `terminal_id`, `incarnation`, running state, and ownership at dispatch time. `INPUT_*` and `RESIZE` from read-only observers or non-owners (when an interactive owner is active) are rejected with `ErrorCode::ReadOnly`. `RESIZE` is accepted **only** from the active interactive owner and propagates an atomic `GRID_SNAPSHOT` to all viewers. Unsubscribed programmatic `INPUT_*` is permitted only against detached terminals (no active interactive owner). No buffered input is ever replayed on reconnect.
 
@@ -267,12 +274,45 @@ Rules:
 4. `HyperlinkDefine { hyperlink_id: u32 (!=0), uri: str_u16(<=2048), id_param: Option<str_u16(<=256)> }` (`tag = 4`, `CAP_EVENTS_HYPERLINKS`)
 5. `FocusChanged { focused: bool }` (`tag = 5`, `CAP_EVENTS_FOCUS`)
 6. `MouseModeChanged { tracking: u8 (0=Off, 1=X10, 2=ButtonEvent, 3=AnyEvent), sgr_encoding: bool }` (`tag = 6`, `CAP_EVENTS_MOUSE`)
+7. `OwnershipChanged { owner_connected: bool, is_owner: bool }` (`tag = 7`, `CAP_OWNERSHIP_TAKEOVER` — `is_owner` is stamped per-recipient; `is_owner == true` requires `owner_connected == true`)
 
 **Ordered Event, Resync & Clean Downgrade Rules:**
 - One-shot terminal events are delivered only to subscribers with `SubscribeFlags::INCLUDE_EVENTS` and only for variants whose required capability bit was negotiated. Unnegotiated event variants are silently suppressed without protocol errors, preserving monotonic `event_seq` ordering.
 - `RESYNC` and fresh `SUBSCRIBE` connections **MUST NEVER** replay prior one-shot side effects (`Bell`, `ClipboardSet`, `Progress`, etc.).
 - Clients own clipboard consent and link opening; servers never mutate the host clipboard or launch URLs, and never answer OSC 52 read queries (`?`) with host clipboard data.
 - Clients that do not negotiate `CAP_EVENTS_HYPERLINKS` receive `hyperlink_id = 0` on all grid and scrollback cells; clients that do not negotiate `CAP_KITTY_KEYBOARD` receive legacy xterm key encoding and have `KITTY_KEYBOARD_ACTIVE` masked off. `INPUT_MOUSE` and `INPUT_FOCUS` enforce the same interactive ownership rules as `INPUT_*` (`ErrorCode::ReadOnly` for observers/non-owners) and produce zero PTY bytes when the application has not enabled the corresponding reporting mode.
+
+### 7.8 Capability-Gated Terminal Metadata (`0x0701..=0x0703`, requires `CAP_TERMINAL_METADATA`)
+
+| Opcode | Name | Dir | Payload Fields |
+| --- | --- | --- | --- |
+| `0x0701` | `TERMINAL_DESCRIBE` | C→S | `terminal_id: u64`, `incarnation: Option<u64>` |
+| `0x0702` | `TERMINAL_DESCRIBE_RESPONSE` | S→C | `details: TerminalDetails` |
+| `0x0703` | `TERMINAL_SET_LABELS` | C→S | `terminal_id: u64`, `incarnation: Option<u64>`, `replace: bool`, `set: [(str_u16(1..=128), str_u16(<=1024))]`, `remove: [str_u16(1..=128)]` *(server replies `OK`)* |
+
+#### `TerminalDetails`
+`info: TerminalInfo`, `cwd: str_u16(<=4096)`, `shell_pid: Option<u32>`, `foreground_pid: Option<u32>`, `foreground_comm: Option<str_u16(<=256)>`, `argv: [str_u16(<=4096)]`, `labels: [(str_u16(1..=128), str_u16(<=1024))]` (sorted map, max 128 entries), `owner_connected: bool`, `subscriber_count: u32`.
+
+- `cwd` combines OSC 7 / OSC 9;9 / OSC 1337 reports with live OS process lookup (`/proc/<pid>/cwd` on Linux), falling back to the last known or spawn `cwd` when exited/restorable. On graceful daemon shutdown, live `cwd` and grid dimensions are checkpointed to `manifest.json` before terminating children.
+- `TERMINAL_SET_LABELS` updates live labels and persists them atomically to `manifest.json` (`replace = true` replaces the entire label map with `set`; `replace = false` deletes `remove` keys and upserts `set` keys).
+
+### 7.9 Capability-Gated Global Lifecycle Push Stream (`0x0801..=0x0803`, requires `CAP_LIFECYCLE_EVENTS`)
+
+| Opcode | Name | Dir | Payload Fields |
+| --- | --- | --- | --- |
+| `0x0801` | `SUBSCRIBE_LIFECYCLE` | C→S | *(empty; server replies `OK`)* |
+| `0x0802` | `UNSUBSCRIBE_LIFECYCLE` | C→S | *(empty; server replies `OK`)* |
+| `0x0803` | `LIFECYCLE_EVENT` | S→C | `seq: u64 (>=1, strictly monotonic)`, `event: LifecycleEvent` *(push, `request_id = 0`)* |
+
+`LifecycleEvent` variants:
+1. `Created { info: TerminalInfo }` (`tag = 1`)
+2. `Respawned { info: TerminalInfo }` (`tag = 2`)
+3. `Exited { terminal_ref: TerminalRef, exit_code: Option<i32>, signal: Option<u32> }` (`tag = 3`)
+4. `Closed { terminal_ref: TerminalRef }` (`tag = 4`)
+5. `TitleChanged { terminal_ref: TerminalRef, title: str_u16(<=512) }` (`tag = 5`)
+6. `CwdChanged { terminal_ref: TerminalRef, cwd: str_u16(<=4096) }` (`tag = 6`)
+
+Clients receive no `LIFECYCLE_EVENT` frames until they send `SUBSCRIBE_LIFECYCLE` (idempotent) and stop receiving them after `UNSUBSCRIBE_LIFECYCLE` (idempotent). Calling either opcode without negotiating `CAP_LIFECYCLE_EVENTS` fails with `ErrorCode::CapabilityNotNegotiated`.
 
 ---
 
@@ -305,3 +345,4 @@ Checked-in deterministic binary wire streams live in `fixtures/v1/*.hmx` (concat
 - `emoji_graphemes.hmx` — Multi-codepoint UTF-8 grapheme clusters (ZWJ family emoji, regional flags, skin-tone modifiers, combining diacritics).
 - `cursor_shapes_and_modes.hmx` — All cursor shapes (`Block`, `Underline`, `Bar`, `HollowBlock`), visibility/blinking toggles, and terminal mode bitmasks.
 - `interleaved_streams_and_fragmentation.hmx` — Interleaved multi-terminal streams combining a fragmented `GRID_SNAPSHOT`, an interleaved high-priority `GRID_UPDATE`, and all 6 ordered one-shot `TERMINAL_EVENT` variants.
+- `metadata_ownership_and_lifecycle.hmx` — `TerminalState::Restorable`, `TERMINAL_DESCRIBE`/`TERMINAL_SET_LABELS`, `SubscribeFlags::TAKE_OWNERSHIP` + `OwnershipChanged`, and `SUBSCRIBE_LIFECYCLE` pushing all 6 `LifecycleEvent` variants.

@@ -1,11 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use hexomux_proto::{
     Capabilities, Cell, CellAttrs, CellContent, CellStyle, CellWidth, ClipboardTarget, Color,
-    CursorShape, CursorState, DirtyRow, FragmentReassembler, Frame, GridRow, Message,
-    MouseTrackingMode, ProgressState, ProtocolError, RowFlags, ScreenKind, TerminalEvent,
-    TerminalModes, TerminalRef, DEFAULT_MAX_FRAME_PAYLOAD_LEN, MAX_PASTE_LEN, PROTOCOL_VERSION_V1,
+    CursorShape, CursorState, DirtyRow, FragmentReassembler, Frame, GridRow, LifecycleEvent,
+    Message, MouseTrackingMode, ProgressState, ProtocolError, RowFlags, ScreenKind, SubscribeFlags,
+    SubscriptionPriority, TerminalDetails, TerminalEvent, TerminalInfo, TerminalModes, TerminalRef,
+    TerminalState, DEFAULT_MAX_FRAME_PAYLOAD_LEN, MAX_PASTE_LEN, PROTOCOL_VERSION_V1,
 };
 
 use crate::synthetic::{write_grapheme_to_row, write_text_to_row};
@@ -54,14 +55,14 @@ fn handshake_messages() -> (Message, Message) {
     let hello = Message::Hello {
         client_min_version: PROTOCOL_VERSION_V1,
         client_max_version: PROTOCOL_VERSION_V1,
-        capabilities: Capabilities::ALL_V1,
+        capabilities: Capabilities::V1_BASE,
         max_frame_payload_len: DEFAULT_MAX_FRAME_PAYLOAD_LEN,
         client_name: "hexomux-golden-fixture".into(),
     };
     let welcome = Message::Welcome {
         negotiated_version: PROTOCOL_VERSION_V1,
-        server_capabilities: Capabilities::ALL_V1,
-        negotiated_capabilities: Capabilities::ALL_V1,
+        server_capabilities: Capabilities::V1_BASE,
+        negotiated_capabilities: Capabilities::V1_BASE,
         max_frame_payload_len: DEFAULT_MAX_FRAME_PAYLOAD_LEN,
         max_paste_len: MAX_PASTE_LEN as u32,
         server_name: "hexomux-mock-v1".into(),
@@ -915,6 +916,261 @@ fn build_interleaved_streams_and_fragmentation() -> Result<FixtureSpec, Protocol
     })
 }
 
+fn build_metadata_ownership_and_lifecycle() -> Result<FixtureSpec, ProtocolError> {
+    let mut bytes = Vec::new();
+    let mut wire_frames = 0;
+    let mut logical_msgs = 0;
+    let tref = TerminalRef::new(0xC001, 2);
+    let restorable_ref = TerminalRef::new(0xC002, 1);
+
+    let hello = Message::Hello {
+        client_min_version: PROTOCOL_VERSION_V1,
+        client_max_version: PROTOCOL_VERSION_V1,
+        capabilities: Capabilities::ALL_V1,
+        max_frame_payload_len: DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+        client_name: "hexomux-golden-v1-ext".into(),
+    };
+    let welcome = Message::Welcome {
+        negotiated_version: PROTOCOL_VERSION_V1,
+        server_capabilities: Capabilities::ALL_V1,
+        negotiated_capabilities: Capabilities::ALL_V1,
+        max_frame_payload_len: DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+        max_paste_len: MAX_PASTE_LEN as u32,
+        server_name: "hexomux-mock-v1".into(),
+        server_instance_id: 0x0001_0002_0003_0005,
+    };
+
+    let running_info = TerminalInfo {
+        terminal_ref: tref,
+        cols: 48,
+        rows: 6,
+        state: TerminalState::Running,
+        title: "agent-shell".into(),
+        created_at_ms: 1_766_800_000_000,
+    };
+    let restorable_info = TerminalInfo {
+        terminal_ref: restorable_ref,
+        cols: 80,
+        rows: 24,
+        state: TerminalState::Restorable,
+        title: "restored-build".into(),
+        created_at_ms: 1_766_799_000_000,
+    };
+
+    let mut labels = BTreeMap::new();
+    labels.insert("role".into(), "builder".into());
+    labels.insert("workspace".into(), "hexomux".into());
+
+    let mut rows_data = vec![GridRow::blank(48); 6];
+    let green = CellStyle {
+        fg: Color::Indexed(10),
+        attrs: CellAttrs(CellAttrs::BOLD),
+        ..CellStyle::default()
+    };
+    write_text_to_row(&mut rows_data[0], 0, "HEXOMUX METADATA & OWNERSHIP", green);
+    write_text_to_row(
+        &mut rows_data[1],
+        0,
+        "cwd=/work/hexomux fg=cargo owner=true",
+        CellStyle::default(),
+    );
+
+    let seq_msgs: Vec<(u32, Message)> = vec![
+        (1, hello),
+        (1, welcome),
+        (
+            2,
+            Message::TerminalListResponse {
+                terminals: vec![running_info.clone(), restorable_info.clone()],
+            },
+        ),
+        (
+            3,
+            Message::TerminalDescribe {
+                terminal_id: tref.terminal_id,
+                incarnation: Some(tref.incarnation),
+            },
+        ),
+        (
+            3,
+            Message::TerminalDescribeResponse {
+                details: TerminalDetails {
+                    info: running_info.clone(),
+                    cwd: "/work/hexomux".into(),
+                    shell_pid: Some(12000),
+                    foreground_pid: Some(12042),
+                    foreground_comm: Some("cargo".into()),
+                    argv: vec!["/bin/zsh".into()],
+                    labels: labels.clone(),
+                    owner_connected: true,
+                    subscriber_count: 2,
+                },
+            },
+        ),
+        (
+            4,
+            Message::TerminalSetLabels {
+                terminal_id: tref.terminal_id,
+                incarnation: Some(tref.incarnation),
+                replace: false,
+                set: labels,
+                remove: vec!["stale".into()],
+            },
+        ),
+        (4, Message::Ok),
+        (
+            5,
+            Message::Subscribe {
+                terminal_id: tref.terminal_id,
+                incarnation: Some(tref.incarnation),
+                priority: SubscriptionPriority::High,
+                max_fps: 60,
+                flags: SubscribeFlags(
+                    SubscribeFlags::REQUEST_INITIAL_SNAPSHOT
+                        | SubscribeFlags::INCLUDE_EVENTS
+                        | SubscribeFlags::TAKE_OWNERSHIP,
+                ),
+            },
+        ),
+        (
+            5,
+            Message::SubscribeResponse {
+                terminal_ref: tref,
+                priority: SubscriptionPriority::High,
+                effective_max_fps: 60,
+            },
+        ),
+        (
+            0,
+            Message::GridSnapshot {
+                terminal_ref: tref,
+                frame_seq: 1,
+                cols: 48,
+                rows: 6,
+                screen: ScreenKind::Normal,
+                cursor: CursorState {
+                    col: 0,
+                    row: 2,
+                    visible: true,
+                    shape: CursorShape::Block,
+                    blinking: false,
+                },
+                modes: TerminalModes(TerminalModes::AUTO_WRAP),
+                title: "agent-shell".into(),
+                scrollback_lines: 10,
+                rows_data,
+            },
+        ),
+        (
+            0,
+            Message::TerminalEvent {
+                terminal_ref: tref,
+                event_seq: 1,
+                event: TerminalEvent::OwnershipChanged {
+                    owner_connected: true,
+                    is_owner: true,
+                },
+            },
+        ),
+        (
+            0,
+            Message::TerminalEvent {
+                terminal_ref: tref,
+                event_seq: 2,
+                event: TerminalEvent::OwnershipChanged {
+                    owner_connected: false,
+                    is_owner: false,
+                },
+            },
+        ),
+        (6, Message::SubscribeLifecycle),
+        (6, Message::Ok),
+        (
+            0,
+            Message::LifecycleEvent {
+                seq: 1,
+                event: LifecycleEvent::Created {
+                    info: running_info.clone(),
+                },
+            },
+        ),
+        (
+            0,
+            Message::LifecycleEvent {
+                seq: 2,
+                event: LifecycleEvent::TitleChanged {
+                    terminal_ref: tref,
+                    title: "cargo test".into(),
+                },
+            },
+        ),
+        (
+            0,
+            Message::LifecycleEvent {
+                seq: 3,
+                event: LifecycleEvent::CwdChanged {
+                    terminal_ref: tref,
+                    cwd: "/work/hexomux/crates".into(),
+                },
+            },
+        ),
+        (
+            0,
+            Message::LifecycleEvent {
+                seq: 4,
+                event: LifecycleEvent::Exited {
+                    terminal_ref: tref,
+                    exit_code: Some(0),
+                    signal: None,
+                },
+            },
+        ),
+        (
+            0,
+            Message::LifecycleEvent {
+                seq: 5,
+                event: LifecycleEvent::Respawned {
+                    info: TerminalInfo {
+                        terminal_ref: TerminalRef::new(0xC001, 3),
+                        ..running_info
+                    },
+                },
+            },
+        ),
+        (
+            0,
+            Message::LifecycleEvent {
+                seq: 6,
+                event: LifecycleEvent::Closed {
+                    terminal_ref: restorable_ref,
+                },
+            },
+        ),
+        (7, Message::UnsubscribeLifecycle),
+        (7, Message::Ok),
+    ];
+
+    for (idx, (req_id, msg)) in seq_msgs.iter().enumerate() {
+        push_msg_frames(
+            &mut bytes,
+            &mut wire_frames,
+            &mut logical_msgs,
+            *req_id,
+            msg,
+            DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+            (idx + 1) as u32,
+        )?;
+    }
+
+    Ok(FixtureSpec {
+        name: "metadata_ownership_and_lifecycle.hmx",
+        description: "Restorable state, TERMINAL_DESCRIBE/SET_LABELS, TAKE_OWNERSHIP + OwnershipChanged, and SUBSCRIBE_LIFECYCLE stream",
+        bytes,
+        wire_frame_count: wire_frames,
+        logical_message_count: logical_msgs,
+    })
+}
+
 /// Deterministically generate the entire golden v1 binary fixture corpus.
 pub fn build_all_fixtures() -> Result<Vec<FixtureSpec>, ProtocolError> {
     Ok(vec![
@@ -925,6 +1181,7 @@ pub fn build_all_fixtures() -> Result<Vec<FixtureSpec>, ProtocolError> {
         build_emoji_graphemes()?,
         build_cursor_shapes_and_modes()?,
         build_interleaved_streams_and_fragmentation()?,
+        build_metadata_ownership_and_lifecycle()?,
     ])
 }
 
@@ -1045,6 +1302,7 @@ pub fn verify_fixture_bytes(bytes: &[u8]) -> Result<(FixtureSummary, Vec<(u32, M
 
     let mut last_frame_seq: HashMap<TerminalRef, (u64, u16, u16)> = HashMap::new();
     let mut last_event_seq: HashMap<TerminalRef, u64> = HashMap::new();
+    let mut last_lifecycle_seq = 0u64;
     let mut snapshots = 0usize;
     let mut updates = 0usize;
     let mut events = 0usize;
@@ -1148,6 +1406,14 @@ pub fn verify_fixture_bytes(bytes: &[u8]) -> Result<(FixtureSummary, Vec<(u32, M
                     }
                 }
                 last_event_seq.insert(*terminal_ref, *event_seq);
+            }
+            Message::LifecycleEvent { seq, .. } => {
+                if *seq <= last_lifecycle_seq {
+                    return Err(format!(
+                        "non-monotonic lifecycle seq {seq} <= {last_lifecycle_seq}"
+                    ));
+                }
+                last_lifecycle_seq = *seq;
             }
             _ => {}
         }

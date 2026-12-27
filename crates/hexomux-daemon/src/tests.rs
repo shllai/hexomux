@@ -2033,3 +2033,181 @@ fn idle_subscriptions_emit_zero_spurious_frames_and_paused_resync_preserves_scro
     daemon.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn osc7_parser_handles_file_uris_percent_encoding_and_raw_paths() {
+    use crate::proc_info::parse_osc7_cwd;
+
+    assert_eq!(
+        parse_osc7_cwd("file://localhost/home/ubuntu/my%20dir/sub"),
+        Some("/home/ubuntu/my dir/sub".into())
+    );
+    assert_eq!(
+        parse_osc7_cwd("file:///tmp/plain"),
+        Some("/tmp/plain".into())
+    );
+    assert_eq!(
+        parse_osc7_cwd("/var/tmp/raw-path"),
+        Some("/var/tmp/raw-path".into())
+    );
+    assert_eq!(parse_osc7_cwd(""), None);
+    assert_eq!(parse_osc7_cwd("https://example.com/foo"), None);
+    assert_eq!(parse_osc7_cwd("file://only-host-no-slash"), None);
+}
+
+#[test]
+fn split_spawn_env_filters_secrets_ephemeral_and_self_identity_from_manifest() {
+    use crate::manifest::{is_secret_env_key, split_spawn_env};
+
+    assert!(is_secret_env_key("OPENAI_API_KEY"));
+    assert!(is_secret_env_key("GITHUB_TOKEN"));
+    assert!(is_secret_env_key("db_password"));
+    assert!(is_secret_env_key("AWS_SECRET_ACCESS_KEY"));
+    assert!(!is_secret_env_key("RUST_LOG"));
+    assert!(!is_secret_env_key("EDITOR"));
+
+    let split = split_spawn_env(
+        vec![
+            ("HEXOMUX_LABEL_role".into(), "worker".into()),
+            ("HEXOMUX_EPHEMERAL_ENV".into(), "ONE_SHOT, TEMP_VAR".into()),
+            ("HEXOMUX_TERMINAL_ID".into(), "999".into()),
+            ("HEXOMUX_INCARNATION".into(), "5".into()),
+            ("HEXOMUX_SOCKET".into(), "/fake.sock".into()),
+            ("ONE_SHOT".into(), "ephemeral".into()),
+            ("TEMP_VAR".into(), "ephemeral2".into()),
+            ("ANTHROPIC_API_KEY".into(), "sk-ant-123".into()),
+            ("CUSTOM_PREFIX_A".into(), "drop-me".into()),
+            ("KEEP_ME".into(), "yes".into()),
+        ],
+        &["CUSTOM_PREFIX_*".into()],
+    );
+
+    assert_eq!(split.labels.get("role").map(String::as_str), Some("worker"));
+    // Child receives ephemeral, secrets, and custom-prefix vars, but NOT meta/self-identity overrides
+    assert!(split.child_env.iter().any(|(k, _)| k == "ONE_SHOT"));
+    assert!(split
+        .child_env
+        .iter()
+        .any(|(k, _)| k == "ANTHROPIC_API_KEY"));
+    assert!(split.child_env.iter().any(|(k, _)| k == "CUSTOM_PREFIX_A"));
+    assert!(split.child_env.iter().any(|(k, _)| k == "KEEP_ME"));
+    assert!(!split
+        .child_env
+        .iter()
+        .any(|(k, _)| k == "HEXOMUX_EPHEMERAL_ENV" || k == "HEXOMUX_TERMINAL_ID"));
+
+    // Persisted manifest env contains ONLY KEEP_ME!
+    assert_eq!(
+        split.persisted_env,
+        vec![("KEEP_ME".to_string(), "yes".to_string())]
+    );
+
+    // Wildcard HEXOMUX_EPHEMERAL_ENV=* excludes all env vars from manifest
+    let split_all = split_spawn_env(
+        vec![
+            ("HEXOMUX_EPHEMERAL_ENV".into(), "*".into()),
+            ("KEEP_ME".into(), "only-child".into()),
+        ],
+        &[],
+    );
+    assert_eq!(
+        split_all.child_env,
+        vec![("KEEP_ME".to_string(), "only-child".to_string())]
+    );
+    assert!(split_all.persisted_env.is_empty());
+}
+
+#[test]
+fn respawn_propagates_manifest_save_error_instead_of_silently_ignoring() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("hexomux-respawn-save-err-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let manifest_dir = dir.join("manifest_dir");
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+    let sock = dir.join("hexomux.sock");
+    let manifest_path = manifest_dir.join("manifest.json");
+
+    let mut cfg = DaemonConfig::new(&sock);
+    cfg.manifest_path = Some(manifest_path.clone());
+    cfg.num_shards = 1;
+    let daemon = spawn_daemon(cfg).unwrap();
+
+    let mut client = connect_unix_stream(&sock).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reasm = FragmentReassembler::new();
+    send_wire_msg(
+        &mut client,
+        1,
+        &Message::Hello {
+            client_min_version: PROTOCOL_VERSION_V1,
+            client_max_version: PROTOCOL_VERSION_V1,
+            capabilities: Capabilities::ALL_V1,
+            max_frame_payload_len: DEFAULT_MAX_FRAME_PAYLOAD_LEN,
+            client_name: "respawn-err-test".into(),
+        },
+    );
+    let (_, _) = recv_wire_msg(&mut client, &mut reasm).unwrap();
+
+    send_wire_msg(
+        &mut client,
+        2,
+        &Message::TerminalCreate {
+            cols: 80,
+            rows: 24,
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: Some("/tmp".into()),
+            env: vec![],
+        },
+    );
+    let (_, create_msg) = recv_wire_msg(&mut client, &mut reasm).unwrap();
+    let tref = match create_msg {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => panic!("expected TerminalCreateResponse, got {other:?}"),
+    };
+
+    // Make manifest_dir read-only so save_atomic on respawn fails!
+    std::fs::set_permissions(&manifest_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    send_wire_msg(
+        &mut client,
+        3,
+        &Message::TerminalRespawn {
+            terminal_ref: tref,
+            argv: vec![],
+            cwd: None,
+            env: vec![],
+        },
+    );
+    let resp = loop {
+        let (rid, m) = recv_wire_msg(&mut client, &mut reasm).unwrap();
+        if rid == 3 {
+            break m;
+        }
+    };
+
+    // Restore permissions BEFORE asserting so cleanup always succeeds even on failure.
+    std::fs::set_permissions(&manifest_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    match resp {
+        Message::Error {
+            code: ErrorCode::Internal,
+            message,
+            ..
+        } => {
+            assert!(
+                message.contains("failed to persist manifest"),
+                "unexpected error message: {message}"
+            );
+        }
+        other => {
+            panic!("expected Error(Internal) when manifest save fails on respawn, got {other:?}")
+        }
+    }
+
+    drop(client);
+    daemon.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}

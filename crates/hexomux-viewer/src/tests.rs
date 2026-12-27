@@ -48,7 +48,7 @@ fn write_ascii(row: &mut GridRow, start: usize, text: &str, style: CellStyle) {
 fn all_golden_fixtures_replay_and_render_valid_deterministic_pngs() {
     let dir = fixtures_dir();
     let files = list_fixture_files(&dir).unwrap();
-    assert_eq!(files.len(), 7, "expected 7 golden v1 fixtures");
+    assert_eq!(files.len(), 8, "expected 8 golden v1 fixtures");
 
     let theme = Theme::default();
     let opts = RenderOptions {

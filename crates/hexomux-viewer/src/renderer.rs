@@ -1395,5 +1395,9 @@ fn format_event(ev: &TerminalEvent) -> String {
             tracking,
             sgr_encoding,
         } => format!("Mouse({tracking:?} sgr={sgr_encoding})"),
+        TerminalEvent::OwnershipChanged {
+            owner_connected,
+            is_owner,
+        } => format!("Owner(connected={owner_connected} self={is_owner})"),
     }
 }

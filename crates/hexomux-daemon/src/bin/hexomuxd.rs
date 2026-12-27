@@ -24,6 +24,7 @@ fn print_help() {
            --per-client-staging-bytes <N> Per-client outbound staging byte ceiling\n\
            --total-staging-bytes <N>   Daemon-wide outbound staging byte ceiling\n\
            --stalled-timeout-ms <MS>   Disconnect stalled readers after <MS> unwritable ms\n\
+           --manifest-exclude-env <P>  Exclude env name or prefix (e.g. FOO*) from manifest (repeatable)\n\
            -h, --help                  Show this help"
     );
 }
@@ -42,6 +43,7 @@ fn parse_args() -> Result<Option<DaemonConfig>, String> {
     let mut per_client_staging: Option<usize> = None;
     let mut total_staging: Option<usize> = None;
     let mut stalled_timeout_ms: Option<u64> = None;
+    let mut manifest_exclude_env: Vec<String> = Vec::new();
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -147,6 +149,14 @@ fn parse_args() -> Result<Option<DaemonConfig>, String> {
                     .map_err(|_| format!("invalid --stalled-timeout-ms `{v}`"))?;
                 stalled_timeout_ms = Some(parsed.max(50));
             }
+            "--manifest-exclude-env" => {
+                let v = args.next().ok_or_else(|| {
+                    "--manifest-exclude-env requires a name or prefix*".to_string()
+                })?;
+                if !v.is_empty() {
+                    manifest_exclude_env.push(v);
+                }
+            }
             other => {
                 return Err(format!("unknown argument `{other}` (use --help)"));
             }
@@ -194,6 +204,7 @@ fn parse_args() -> Result<Option<DaemonConfig>, String> {
     if let Some(ms) = stalled_timeout_ms {
         cfg.backpressure.stalled_writer_timeout = std::time::Duration::from_millis(ms);
     }
+    cfg.manifest_exclude_env = manifest_exclude_env;
     Ok(Some(cfg))
 }
 

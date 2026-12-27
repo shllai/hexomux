@@ -797,6 +797,18 @@ impl ClientInbox {
         Some(eff_fps)
     }
 
+    /// Demote a previously owning `High`-priority subscription to `Normal` when another client
+    /// explicitly takes over interactive ownership via `TAKE_OWNERSHIP`.
+    pub fn demote_to_normal(&self, tid: TerminalId) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sub) = st.subs.get_mut(&tid) {
+            if sub.priority == SubscriptionPriority::High {
+                sub.priority = SubscriptionPriority::Normal;
+                sub.echo_boost_until = None;
+            }
+        }
+    }
+
     /// Mark a subscribed terminal as respawned so it immediately delivers a fresh `GRID_SNAPSHOT`.
     pub fn on_respawn(&self, tid: TerminalId, new_inc: Incarnation) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());

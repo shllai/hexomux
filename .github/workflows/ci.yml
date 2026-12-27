@@ -86,7 +86,7 @@ jobs:
             --dirty-overlay \
             --width-overlay \
             --out-dir "$SHOT_DIR"
-          test "$(ls -1 "$SHOT_DIR"/*.png | wc -l)" -eq 7
+          test "$(ls -1 "$SHOT_DIR"/*.png | wc -l)" -eq 8
 
           SOCK="${RUNNER_TEMP}/hexomux-ci-viewer.sock"
           ./target/debug/hexomux-mock-server --socket "$SOCK" --terminals 16 --fps 30 &

@@ -918,3 +918,241 @@ fn rejects_malformed_scrollback_and_event_payloads() {
     .encode_payload()
     .is_err());
 }
+
+#[test]
+fn round_trip_restorable_metadata_ownership_and_lifecycle_messages() {
+    use std::collections::BTreeMap;
+
+    let tref = TerminalRef::new(777, 3);
+    let mut labels = BTreeMap::new();
+    labels.insert("role".into(), "agent".into());
+    labels.insert("plan".into(), "shl-103".into());
+
+    let restorable_info = TerminalInfo {
+        terminal_ref: tref,
+        cols: 120,
+        rows: 36,
+        state: TerminalState::Restorable,
+        title: "restored-shell".into(),
+        created_at_ms: 1_700_000_999_000,
+    };
+
+    let msgs = vec![
+        Message::TerminalListResponse {
+            terminals: vec![restorable_info.clone()],
+        },
+        Message::TerminalStateChanged {
+            terminal_ref: tref,
+            state: TerminalState::Restorable,
+        },
+        Message::Subscribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(
+                SubscribeFlags::REQUEST_INITIAL_SNAPSHOT
+                    | SubscribeFlags::INCLUDE_EVENTS
+                    | SubscribeFlags::TAKE_OWNERSHIP,
+            ),
+        },
+        Message::TerminalEvent {
+            terminal_ref: tref,
+            event_seq: 9,
+            event: TerminalEvent::OwnershipChanged {
+                owner_connected: true,
+                is_owner: true,
+            },
+        },
+        Message::TerminalEvent {
+            terminal_ref: tref,
+            event_seq: 10,
+            event: TerminalEvent::OwnershipChanged {
+                owner_connected: false,
+                is_owner: false,
+            },
+        },
+        Message::TerminalDescribe {
+            terminal_id: tref.terminal_id,
+            incarnation: None,
+        },
+        Message::TerminalDescribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+        },
+        Message::TerminalDescribeResponse {
+            details: TerminalDetails {
+                info: restorable_info.clone(),
+                cwd: "/home/ubuntu/code/shllai/hexomux".into(),
+                shell_pid: Some(4242),
+                foreground_pid: Some(4299),
+                foreground_comm: Some("nvim".into()),
+                argv: vec!["/bin/zsh".into(), "-l".into()],
+                labels: labels.clone(),
+                owner_connected: true,
+                subscriber_count: 3,
+            },
+        },
+        Message::TerminalSetLabels {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            replace: false,
+            set: labels,
+            remove: vec!["obsolete".into()],
+        },
+        Message::SubscribeLifecycle,
+        Message::UnsubscribeLifecycle,
+        Message::LifecycleEvent {
+            seq: 1,
+            event: LifecycleEvent::Created {
+                info: restorable_info.clone(),
+            },
+        },
+        Message::LifecycleEvent {
+            seq: 2,
+            event: LifecycleEvent::Respawned {
+                info: TerminalInfo {
+                    state: TerminalState::Running,
+                    ..restorable_info
+                },
+            },
+        },
+        Message::LifecycleEvent {
+            seq: 3,
+            event: LifecycleEvent::Exited {
+                terminal_ref: tref,
+                exit_code: Some(0),
+                signal: None,
+            },
+        },
+        Message::LifecycleEvent {
+            seq: 4,
+            event: LifecycleEvent::Closed { terminal_ref: tref },
+        },
+        Message::LifecycleEvent {
+            seq: 5,
+            event: LifecycleEvent::TitleChanged {
+                terminal_ref: tref,
+                title: "vim main.rs".into(),
+            },
+        },
+        Message::LifecycleEvent {
+            seq: 6,
+            event: LifecycleEvent::CwdChanged {
+                terminal_ref: tref,
+                cwd: "/tmp/work".into(),
+            },
+        },
+    ];
+
+    for msg in msgs {
+        let payload = msg.encode_payload().expect("encode shl-103 message");
+        let decoded =
+            Message::decode_payload(msg.opcode(), &payload).expect("decode shl-103 message");
+        assert_eq!(msg, decoded);
+    }
+
+    // Downgrade helper for legacy clients without CAP_RESTORABLE_STATE
+    assert_eq!(
+        TerminalState::Restorable.downgrade_for_caps(Capabilities::V1_BASE),
+        TerminalState::Exited {
+            exit_code: None,
+            signal: None,
+        }
+    );
+    assert_eq!(
+        TerminalState::Restorable.downgrade_for_caps(Capabilities::RESTORABLE_STATE),
+        TerminalState::Restorable
+    );
+
+    // Capability gating checks for new opcodes & flags
+    assert_eq!(
+        Message::Subscribe {
+            terminal_id: tref.terminal_id,
+            incarnation: None,
+            priority: SubscriptionPriority::High,
+            max_fps: 60,
+            flags: SubscribeFlags(SubscribeFlags::TAKE_OWNERSHIP),
+        }
+        .required_capability(),
+        Capabilities::OWNERSHIP_TAKEOVER
+    );
+    assert_eq!(
+        Message::TerminalEvent {
+            terminal_ref: tref,
+            event_seq: 1,
+            event: TerminalEvent::OwnershipChanged {
+                owner_connected: true,
+                is_owner: false,
+            },
+        }
+        .required_capability(),
+        Capabilities::OWNERSHIP_TAKEOVER
+    );
+    assert_eq!(
+        Message::TerminalDescribe {
+            terminal_id: tref.terminal_id,
+            incarnation: None,
+        }
+        .required_capability(),
+        Capabilities::TERMINAL_METADATA
+    );
+    assert_eq!(
+        Message::TerminalSetLabels {
+            terminal_id: tref.terminal_id,
+            incarnation: None,
+            replace: false,
+            set: BTreeMap::new(),
+            remove: vec![],
+        }
+        .required_capability(),
+        Capabilities::TERMINAL_METADATA
+    );
+    assert_eq!(
+        Message::SubscribeLifecycle.required_capability(),
+        Capabilities::LIFECYCLE_EVENTS
+    );
+    assert_eq!(
+        Message::UnsubscribeLifecycle.required_capability(),
+        Capabilities::LIFECYCLE_EVENTS
+    );
+    assert_eq!(
+        Message::LifecycleEvent {
+            seq: 1,
+            event: LifecycleEvent::Closed { terminal_ref: tref },
+        }
+        .required_capability(),
+        Capabilities::LIFECYCLE_EVENTS
+    );
+
+    // Negative validation checks: OwnershipChanged(false, true), LifecycleEvent(seq=0), empty label key
+    assert!(Message::TerminalEvent {
+        terminal_ref: tref,
+        event_seq: 1,
+        event: TerminalEvent::OwnershipChanged {
+            owner_connected: false,
+            is_owner: true,
+        },
+    }
+    .encode_payload()
+    .is_err());
+
+    assert!(Message::LifecycleEvent {
+        seq: 0,
+        event: LifecycleEvent::Closed { terminal_ref: tref },
+    }
+    .encode_payload()
+    .is_err());
+
+    let mut bad_labels = BTreeMap::new();
+    bad_labels.insert(String::new(), "val".into());
+    assert!(Message::TerminalSetLabels {
+        terminal_id: tref.terminal_id,
+        incarnation: None,
+        replace: false,
+        set: bad_labels,
+        remove: vec![],
+    }
+    .encode_payload()
+    .is_err());
+}

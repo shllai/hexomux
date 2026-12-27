@@ -431,6 +431,7 @@ pub fn event_short_name(ev: &TerminalEvent) -> &'static str {
         TerminalEvent::HyperlinkDefine { .. } => "HyperlinkDefine",
         TerminalEvent::FocusChanged { .. } => "FocusChanged",
         TerminalEvent::MouseModeChanged { .. } => "MouseModeChanged",
+        TerminalEvent::OwnershipChanged { .. } => "OwnershipChanged",
     }
 }
 

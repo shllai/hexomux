@@ -1,16 +1,17 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use hexomux_proto::{
-    ErrorCode, Incarnation, KeyCode, KeyEventKind, Message, Modifiers, MouseButton, MouseEventKind,
-    ScrollbackAnchor, SignalKind, SubscriptionPriority, TerminalEvent, TerminalId, TerminalInfo,
-    TerminalRef, TerminalState, MAX_PASTE_LEN,
+    ErrorCode, Incarnation, KeyCode, KeyEventKind, LifecycleEvent, Message, Modifiers, MouseButton,
+    MouseEventKind, ScrollbackAnchor, SignalKind, SubscriptionPriority, TerminalDetails,
+    TerminalEvent, TerminalId, TerminalInfo, TerminalRef, TerminalState, MAX_LABELS_COUNT,
+    MAX_PASTE_LEN,
 };
 use pty_process::{OwnedReadPty, OwnedWritePty, Size};
 use rustix::process::{kill_process, kill_process_group, Pid, Signal};
@@ -18,7 +19,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::LocalSet;
 
-use crate::manifest::TerminalDescriptor;
+use crate::manifest::{TerminalDescriptor, ENV_INCARNATION, ENV_SOCKET, ENV_TERMINAL_ID};
+use crate::proc_info::{lookup_foreground_pid, lookup_proc_comm, lookup_proc_cwd};
 use crate::scheduler::{ActiveBgTracker, ClientInbox};
 use crate::vt::{
     CanonicalGrid, VtEngine, DEFAULT_MAX_SCROLLBACK_BYTES, DEFAULT_MAX_SCROLLBACK_LINES,
@@ -47,6 +49,48 @@ pub struct SequencedTerminalEvent {
     pub terminal_ref: TerminalRef,
     pub event_seq: u64,
     pub event: TerminalEvent,
+    /// When `event` is `TerminalEvent::OwnershipChanged`, identifies which connected client ID
+    /// currently owns the terminal so each subscriber task stamps `is_owner` accurately.
+    pub owner_client_id: Option<u64>,
+}
+
+/// Sequenced global daemon lifecycle event broadcast to `SUBSCRIBE_LIFECYCLE` clients.
+#[derive(Debug, Clone)]
+pub struct SequencedLifecycleEvent {
+    pub seq: u64,
+    pub event: LifecycleEvent,
+}
+
+/// Shared daemon-wide lifecycle event broadcast bus with strictly monotonic sequence numbers.
+#[derive(Clone)]
+pub struct LifecycleBus {
+    tx: broadcast::Sender<SequencedLifecycleEvent>,
+    next_seq: Arc<AtomicU64>,
+}
+
+impl LifecycleBus {
+    pub fn new() -> Self {
+        let (tx, _) = broadcast::channel(1024);
+        Self {
+            tx,
+            next_seq: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn emit(&self, event: LifecycleEvent) {
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send(SequencedLifecycleEvent { seq, event });
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<SequencedLifecycleEvent> {
+        self.tx.subscribe()
+    }
+}
+
+impl Default for LifecycleBus {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Configurable per-terminal scrollback bounds passed to each `VtEngine`.
@@ -98,6 +142,8 @@ pub struct TerminalHandle {
     subscribers: Mutex<HashMap<u64, SubRegistration>>,
     active_high_subs: AtomicU32,
     active_bg_subs: AtomicU32,
+    subscriber_count: AtomicU32,
+    owner_connected: AtomicBool,
     max_bg_fps: AtomicU16,
     has_explicit_bg_fps: AtomicBool,
     grid_stale: AtomicBool,
@@ -165,6 +211,14 @@ impl TerminalHandle {
         self.event_tx.subscribe()
     }
 
+    pub fn is_owner_connected(&self) -> bool {
+        self.owner_connected.load(Ordering::Acquire)
+    }
+
+    pub fn subscriber_count(&self) -> u32 {
+        self.subscriber_count.load(Ordering::Acquire)
+    }
+
     fn emit_events(
         &self,
         incarnation: Incarnation,
@@ -184,7 +238,48 @@ impl TerminalHandle {
                 terminal_ref,
                 event_seq: *event_seq,
                 event,
+                owner_client_id: None,
             });
+        }
+    }
+
+    fn emit_ownership_changed(
+        &self,
+        incarnation: Incarnation,
+        event_seq: &mut u64,
+        owner_client_id: Option<u64>,
+    ) {
+        *event_seq = event_seq.saturating_add(1);
+        let _ = self.event_tx.send(SequencedTerminalEvent {
+            terminal_ref: TerminalRef {
+                terminal_id: self.terminal_id,
+                incarnation,
+            },
+            event_seq: *event_seq,
+            event: TerminalEvent::OwnershipChanged {
+                owner_connected: owner_client_id.is_some(),
+                is_owner: false,
+            },
+            owner_client_id,
+        });
+    }
+
+    fn demote_owner_subscriber(&self, old_owner_id: u64) {
+        let maybe_inbox = {
+            let mut guard = self.subscribers.lock().unwrap_or_else(|e| e.into_inner());
+            let upgraded = if let Some(reg) = guard.get_mut(&old_owner_id) {
+                if reg.priority == SubscriptionPriority::High {
+                    reg.priority = SubscriptionPriority::Normal;
+                }
+                reg.inbox.upgrade()
+            } else {
+                None
+            };
+            self.recompute_sub_stats_locked(&mut guard);
+            upgraded
+        };
+        if let Some(inbox) = maybe_inbox {
+            inbox.demote_to_normal(self.terminal_id);
         }
     }
 
@@ -266,6 +361,8 @@ impl TerminalHandle {
         }
         self.active_high_subs.store(high, Ordering::Release);
         self.active_bg_subs.store(bg, Ordering::Release);
+        self.subscriber_count
+            .store(guard.len().min(u32::MAX as usize) as u32, Ordering::Release);
         self.max_bg_fps.store(max_fps, Ordering::Release);
         self.has_explicit_bg_fps
             .store(any_explicit, Ordering::Release);
@@ -370,12 +467,31 @@ pub enum TerminalCmd {
     RegisterSubscriber {
         client_id: u64,
         request_interactive: bool,
+        take_ownership: bool,
         reply: oneshot::Sender<bool>,
     },
     /// Remove a subscribed client from this terminal, releasing interactive ownership if held.
     UnregisterSubscriber { client_id: u64 },
     /// Force immediate canonical grid materialization if deferred VT bytes are pending.
     SyncGrid { reply: oneshot::Sender<()> },
+    /// Query live terminal metadata (`CAP_TERMINAL_METADATA`: live cwd, PIDs, comm, argv, labels,
+    /// owner/subscriber counts).
+    Describe {
+        expected_inc: Option<Incarnation>,
+        reply: oneshot::Sender<Result<TerminalDetails, (ErrorCode, String)>>,
+    },
+    /// Mutate live terminal labels and return the resulting label map for manifest persistence.
+    SetLabels {
+        expected_inc: Option<Incarnation>,
+        replace: bool,
+        set: BTreeMap<String, String>,
+        remove: Vec<String>,
+        reply: oneshot::Sender<Result<BTreeMap<String, String>, (ErrorCode, String)>>,
+    },
+    /// Capture current live `(cwd, cols, rows)` for manifest checkpointing on shutdown.
+    SnapshotLiveState {
+        reply: oneshot::Sender<(String, u16, u16)>,
+    },
     InputRaw {
         client_id: u64,
         expected_inc: Incarnation,
@@ -474,12 +590,31 @@ pub struct ShardPool {
 
 impl ShardPool {
     pub fn new(num_shards: usize) -> io::Result<Self> {
-        Self::with_scrollback_limits(num_shards, ScrollbackLimits::default())
+        Self::with_options(
+            num_shards,
+            ScrollbackLimits::default(),
+            PathBuf::new(),
+            LifecycleBus::new(),
+        )
     }
 
     pub fn with_scrollback_limits(
         num_shards: usize,
         scrollback_limits: ScrollbackLimits,
+    ) -> io::Result<Self> {
+        Self::with_options(
+            num_shards,
+            scrollback_limits,
+            PathBuf::new(),
+            LifecycleBus::new(),
+        )
+    }
+
+    pub fn with_options(
+        num_shards: usize,
+        scrollback_limits: ScrollbackLimits,
+        socket_path: PathBuf,
+        lifecycle: LifecycleBus,
     ) -> io::Result<Self> {
         let count = num_shards.max(1);
         let (state_events, _) = broadcast::channel(512);
@@ -491,10 +626,12 @@ impl ShardPool {
             let (tx, rx) = mpsc::unbounded_channel();
             let ev_tx = state_events.clone();
             let bg_tracker = Arc::clone(&active_bg);
+            let sock = socket_path.clone();
+            let lc = lifecycle.clone();
             let handle = thread::Builder::new()
                 .name(format!("hexomux-shard-{idx}"))
                 .spawn(move || {
-                    run_shard_thread(rx, ev_tx, bg_tracker, scrollback_limits);
+                    run_shard_thread(rx, ev_tx, lc, bg_tracker, scrollback_limits, sock);
                 })?;
             shards.push(tx);
             threads.push(handle);
@@ -588,8 +725,10 @@ impl ShardPool {
 fn run_shard_thread(
     mut rx: mpsc::UnboundedReceiver<ShardMsg>,
     state_events: broadcast::Sender<StateChangeEvent>,
+    lifecycle: LifecycleBus,
     active_bg: Arc<ActiveBgTracker>,
     scrollback_limits: ScrollbackLimits,
+    socket_path: PathBuf,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -621,7 +760,9 @@ fn run_shard_thread(
                         created_at_ms,
                         spec,
                         scrollback_limits,
+                        socket_path.clone(),
                         state_events.clone(),
+                        lifecycle.clone(),
                         Arc::clone(&active_bg),
                     );
                     match res {
@@ -638,7 +779,9 @@ fn run_shard_thread(
                     let res = create_restorable_actor(
                         desc,
                         scrollback_limits,
+                        socket_path.clone(),
                         state_events.clone(),
+                        lifecycle.clone(),
                         Arc::clone(&active_bg),
                     );
                     match res {
@@ -679,8 +822,11 @@ fn run_shard_thread(
 }
 
 fn spawn_child_process(
+    terminal_id: TerminalId,
+    incarnation: Incarnation,
+    socket_path: &Path,
     spec: &SpawnSpec,
-) -> Result<(OwnedReadPty, OwnedWritePty, tokio::process::Child), (ErrorCode, String)> {
+) -> Result<LiveProcess, (ErrorCode, String)> {
     let cwd_path = Path::new(&spec.cwd);
     if !cwd_path.is_dir() {
         return Err((
@@ -726,6 +872,13 @@ fn spawn_child_process(
     for (k, v) in &spec.env {
         cmd = cmd.env(k, v);
     }
+    // Authoritatively inject HexoMux self-identity env vars into every spawned/respawned PTY.
+    cmd = cmd
+        .env(ENV_TERMINAL_ID, terminal_id.0.to_string())
+        .env(ENV_INCARNATION, incarnation.0.to_string());
+    if !socket_path.as_os_str().is_empty() {
+        cmd = cmd.env(ENV_SOCKET, socket_path);
+    }
 
     let child = cmd.spawn(pts).map_err(|e| {
         (
@@ -734,16 +887,23 @@ fn spawn_child_process(
         )
     })?;
     let (read_pty, write_pty) = pty.into_split();
-    Ok((read_pty, write_pty, child))
+    Ok(LiveProcess {
+        read_pty,
+        write_pty,
+        child,
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_live_actor(
     terminal_id: TerminalId,
     incarnation: Incarnation,
     created_at_ms: u64,
     spec: SpawnSpec,
     scrollback_limits: ScrollbackLimits,
+    socket_path: PathBuf,
     state_events: broadcast::Sender<StateChangeEvent>,
+    lifecycle: LifecycleBus,
     active_bg: Arc<ActiveBgTracker>,
 ) -> Result<(Arc<TerminalHandle>, mpsc::Sender<TerminalCmd>), (ErrorCode, String)> {
     let vt = VtEngine::with_scrollback_limits(
@@ -753,7 +913,7 @@ fn create_live_actor(
         scrollback_limits.max_lines,
     )
     .map_err(|e| (ErrorCode::Internal, e))?;
-    let (read_pty, write_pty, child) = spawn_child_process(&spec)?;
+    let live = spawn_child_process(terminal_id, incarnation, &socket_path, &spec)?;
 
     let initial_grid = Arc::new(vt.grid().clone());
     let (state_tx, _) = watch::channel((incarnation, TerminalState::Running));
@@ -777,6 +937,8 @@ fn create_live_actor(
         subscribers: Mutex::new(HashMap::new()),
         active_high_subs: AtomicU32::new(0),
         active_bg_subs: AtomicU32::new(0),
+        subscriber_count: AtomicU32::new(0),
+        owner_connected: AtomicBool::new(false),
         max_bg_fps: AtomicU16::new(0),
         has_explicit_bg_fps: AtomicBool::new(false),
         grid_stale: AtomicBool::new(false),
@@ -786,6 +948,7 @@ fn create_live_actor(
         cmd_tx: cmd_tx.clone(),
     });
 
+    let actor_meta = ActorMetadata::new(spec.argv, spec.cwd, spec.labels);
     let actor_handle = Arc::clone(&handle);
     tokio::task::spawn_local(terminal_actor(
         actor_handle,
@@ -793,13 +956,12 @@ fn create_live_actor(
         incarnation,
         TerminalState::Running,
         scrollback_limits,
-        Some(LiveProcess {
-            read_pty,
-            write_pty,
-            child,
-        }),
+        socket_path,
+        actor_meta,
+        Some(live),
         cmd_rx,
         state_events,
+        lifecycle,
     ));
 
     Ok((handle, cmd_tx))
@@ -808,7 +970,9 @@ fn create_live_actor(
 fn create_restorable_actor(
     desc: TerminalDescriptor,
     scrollback_limits: ScrollbackLimits,
+    socket_path: PathBuf,
     state_events: broadcast::Sender<StateChangeEvent>,
+    lifecycle: LifecycleBus,
     active_bg: Arc<ActiveBgTracker>,
 ) -> Result<(Arc<TerminalHandle>, mpsc::Sender<TerminalCmd>), (ErrorCode, String)> {
     let vt = VtEngine::with_scrollback_limits(
@@ -819,10 +983,7 @@ fn create_restorable_actor(
     )
     .map_err(|e| (ErrorCode::Internal, e))?;
     let incarnation = desc.inc();
-    let state = TerminalState::Exited {
-        exit_code: None,
-        signal: None,
-    };
+    let state = TerminalState::Restorable;
 
     let initial_grid = Arc::new(vt.grid().clone());
     let (state_tx, _) = watch::channel((incarnation, state));
@@ -846,6 +1007,8 @@ fn create_restorable_actor(
         subscribers: Mutex::new(HashMap::new()),
         active_high_subs: AtomicU32::new(0),
         active_bg_subs: AtomicU32::new(0),
+        subscriber_count: AtomicU32::new(0),
+        owner_connected: AtomicBool::new(false),
         max_bg_fps: AtomicU16::new(0),
         has_explicit_bg_fps: AtomicBool::new(false),
         grid_stale: AtomicBool::new(false),
@@ -855,6 +1018,7 @@ fn create_restorable_actor(
         cmd_tx: cmd_tx.clone(),
     });
 
+    let actor_meta = ActorMetadata::new(desc.argv, desc.cwd, desc.labels);
     let actor_handle = Arc::clone(&handle);
     tokio::task::spawn_local(terminal_actor(
         actor_handle,
@@ -862,9 +1026,12 @@ fn create_restorable_actor(
         incarnation,
         state,
         scrollback_limits,
+        socket_path,
+        actor_meta,
         None,
         cmd_rx,
         state_events,
+        lifecycle,
     ));
 
     Ok((handle, cmd_tx))
@@ -874,6 +1041,79 @@ struct LiveProcess {
     read_pty: OwnedReadPty,
     write_pty: OwnedWritePty,
     child: tokio::process::Child,
+}
+
+struct ActorMetadata {
+    argv: Vec<String>,
+    labels: BTreeMap<String, String>,
+    last_known_cwd: String,
+    osc7_cwd: Option<String>,
+    osc7_proc_cwd: Option<String>,
+    last_emitted_title: String,
+    last_emitted_cwd: String,
+}
+
+impl ActorMetadata {
+    fn new(argv: Vec<String>, cwd: String, labels: BTreeMap<String, String>) -> Self {
+        Self {
+            argv,
+            labels,
+            last_emitted_cwd: cwd.clone(),
+            last_known_cwd: cwd,
+            osc7_cwd: None,
+            osc7_proc_cwd: None,
+            last_emitted_title: String::new(),
+        }
+    }
+
+    fn reset_on_respawn(
+        &mut self,
+        argv: Vec<String>,
+        cwd: String,
+        labels: BTreeMap<String, String>,
+    ) {
+        self.argv = argv;
+        self.labels = labels;
+        self.last_known_cwd = cwd.clone();
+        self.last_emitted_cwd = cwd;
+        self.osc7_cwd = None;
+        self.osc7_proc_cwd = None;
+        self.last_emitted_title.clear();
+    }
+
+    fn resolve_live(
+        &mut self,
+        state: TerminalState,
+        child: Option<&tokio::process::Child>,
+    ) -> (String, Option<u32>, Option<u32>, Option<String>) {
+        if matches!(state, TerminalState::Running) {
+            if let Some(spid) = child.and_then(|c| c.id()) {
+                let fg_pid = lookup_foreground_pid(spid);
+                let fg_comm = fg_pid
+                    .and_then(lookup_proc_comm)
+                    .or_else(|| lookup_proc_comm(spid));
+                let proc_cwd = fg_pid
+                    .and_then(lookup_proc_cwd)
+                    .or_else(|| lookup_proc_cwd(spid));
+
+                let cwd = match (&self.osc7_cwd, &proc_cwd) {
+                    (Some(osc7), Some(proc_dir)) => {
+                        if self.osc7_proc_cwd.as_deref() == Some(proc_dir.as_str()) {
+                            osc7.clone()
+                        } else {
+                            proc_dir.clone()
+                        }
+                    }
+                    (Some(osc7), None) => osc7.clone(),
+                    (None, Some(proc_dir)) => proc_dir.clone(),
+                    (None, None) => self.last_known_cwd.clone(),
+                };
+                self.last_known_cwd = cwd.clone();
+                return (cwd, Some(spid), fg_pid, fg_comm);
+            }
+        }
+        (self.last_known_cwd.clone(), None, None, None)
+    }
 }
 
 struct WriteQueue {
@@ -935,9 +1175,12 @@ async fn terminal_actor(
     mut incarnation: Incarnation,
     mut state: TerminalState,
     scrollback_limits: ScrollbackLimits,
+    socket_path: PathBuf,
+    mut actor_meta: ActorMetadata,
     initial_live: Option<LiveProcess>,
     mut cmd_rx: mpsc::Receiver<TerminalCmd>,
     state_events: broadcast::Sender<StateChangeEvent>,
+    lifecycle: LifecycleBus,
 ) {
     let (mut read_pty, mut write_pty, mut child) = match initial_live {
         Some(lp) => (Some(lp.read_pty), Some(lp.write_pty), Some(lp.child)),
@@ -975,10 +1218,23 @@ async fn terminal_actor(
                 };
 
                 match cmd {
-                    TerminalCmd::RegisterSubscriber { client_id, request_interactive, reply } => {
+                    TerminalCmd::RegisterSubscriber {
+                        client_id,
+                        request_interactive,
+                        take_ownership,
+                        reply,
+                    } => {
+                        let old_owner = interactive_owner;
                         let granted_owner = if request_interactive {
                             if interactive_owner.is_none() || interactive_owner == Some(client_id) {
                                 interactive_owner = Some(client_id);
+                                observers.remove(&client_id);
+                                true
+                            } else if take_ownership {
+                                if let Some(prev_owner) = interactive_owner.replace(client_id) {
+                                    observers.insert(prev_owner);
+                                    handle.demote_owner_subscriber(prev_owner);
+                                }
                                 observers.remove(&client_id);
                                 true
                             } else {
@@ -992,9 +1248,20 @@ async fn terminal_actor(
                             observers.insert(client_id);
                             false
                         };
+                        handle
+                            .owner_connected
+                            .store(interactive_owner.is_some(), Ordering::Release);
+                        if interactive_owner != old_owner {
+                            handle.emit_ownership_changed(
+                                incarnation,
+                                &mut event_seq,
+                                interactive_owner,
+                            );
+                        }
                         let _ = reply.send(granted_owner);
                     }
                     TerminalCmd::UnregisterSubscriber { client_id } => {
+                        let old_owner = interactive_owner;
                         if interactive_owner == Some(client_id) {
                             interactive_owner = None;
                             if vt.is_focused() && matches!(state, TerminalState::Running) {
@@ -1008,6 +1275,92 @@ async fn terminal_actor(
                             }
                         }
                         observers.remove(&client_id);
+                        handle
+                            .owner_connected
+                            .store(interactive_owner.is_some(), Ordering::Release);
+                        if interactive_owner != old_owner {
+                            handle.emit_ownership_changed(
+                                incarnation,
+                                &mut event_seq,
+                                interactive_owner,
+                            );
+                        }
+                    }
+                    TerminalCmd::Describe { expected_inc, reply } => {
+                        if let Some(exp) = expected_inc {
+                            if exp != incarnation {
+                                let _ = reply.send(Err(incarnation_mismatch(
+                                    handle.terminal_id,
+                                    incarnation,
+                                    exp,
+                                )));
+                                continue;
+                            }
+                        }
+                        let (cwd, shell_pid, foreground_pid, foreground_comm) = actor_meta
+                            .resolve_live(state, child.as_ref());
+                        let details = TerminalDetails {
+                            info: handle.info(),
+                            cwd,
+                            shell_pid,
+                            foreground_pid,
+                            foreground_comm,
+                            argv: actor_meta.argv.clone(),
+                            labels: actor_meta.labels.clone(),
+                            owner_connected: interactive_owner.is_some(),
+                            subscriber_count: handle.subscriber_count(),
+                        };
+                        let _ = reply.send(Ok(details));
+                    }
+                    TerminalCmd::SetLabels {
+                        expected_inc,
+                        replace,
+                        set,
+                        remove,
+                        reply,
+                    } => {
+                        if let Some(exp) = expected_inc {
+                            if exp != incarnation {
+                                let _ = reply.send(Err(incarnation_mismatch(
+                                    handle.terminal_id,
+                                    incarnation,
+                                    exp,
+                                )));
+                                continue;
+                            }
+                        }
+                        let mut next_labels = if replace {
+                            BTreeMap::new()
+                        } else {
+                            let mut cloned = actor_meta.labels.clone();
+                            for k in &remove {
+                                cloned.remove(k);
+                            }
+                            cloned
+                        };
+                        for (k, v) in set {
+                            next_labels.insert(k, v);
+                        }
+                        if next_labels.len() > MAX_LABELS_COUNT {
+                            let _ = reply.send(Err((
+                                ErrorCode::LimitExceeded,
+                                format!(
+                                    "terminal {} label count {} exceeds maximum {}",
+                                    handle.terminal_id.0,
+                                    next_labels.len(),
+                                    MAX_LABELS_COUNT
+                                ),
+                            )));
+                            continue;
+                        }
+                        actor_meta.labels = next_labels.clone();
+                        let _ = reply.send(Ok(next_labels));
+                    }
+                    TerminalCmd::SnapshotLiveState { reply } => {
+                        let (cwd, _, _, _) = actor_meta
+                            .resolve_live(state, child.as_ref());
+                        let info = handle.info();
+                        let _ = reply.send((cwd, info.cols, info.rows));
                     }
                     TerminalCmd::SyncGrid { reply } => {
                         if vt_dirty && !vt.is_sync_held() {
@@ -1248,17 +1601,19 @@ async fn terminal_actor(
                                 continue;
                             }
                         };
-                        match spawn_child_process(&spec) {
-                            Ok((new_read, new_write, new_child)) => {
-                                incarnation = Incarnation(incarnation.0.saturating_add(1));
+                        let next_inc = Incarnation(incarnation.0.saturating_add(1));
+                        match spawn_child_process(handle.terminal_id, next_inc, &socket_path, &spec) {
+                            Ok(live) => {
+                                incarnation = next_inc;
                                 event_seq = 0;
                                 state = TerminalState::Running;
                                 vt = new_vt;
-                                read_pty = Some(new_read);
-                                write_pty = Some(new_write);
-                                child = Some(new_child);
+                                read_pty = Some(live.read_pty);
+                                write_pty = Some(live.write_pty);
+                                child = Some(live.child);
                                 pty_eof = false;
                                 last_sync_at = tokio::time::Instant::now();
+                                actor_meta.reset_on_respawn(spec.argv, spec.cwd, spec.labels);
 
                                 handle.publish_grid(incarnation, Arc::new(vt.grid().clone()), true);
                                 handle.publish_state(incarnation, state, &state_events);
@@ -1343,6 +1698,9 @@ async fn terminal_actor(
                             &mut write_queue,
                             &handle,
                             &mut event_seq,
+                            &mut actor_meta,
+                            child.as_ref().and_then(|c| c.id()),
+                            &lifecycle,
                             &mut vt_dirty,
                             &mut last_bg_epoch,
                             &mut last_sync_at,
@@ -1447,6 +1805,8 @@ async fn terminal_actor(
                             &mut write_queue,
                             &handle,
                             &mut event_seq,
+                            &mut actor_meta,
+                            &lifecycle,
                             &mut vt_dirty,
                             &mut last_bg_epoch,
                             &mut last_sync_at,
@@ -1482,6 +1842,16 @@ async fn terminal_actor(
                 pty_eof = true;
                 state = exit_state;
                 handle.publish_state(incarnation, state, &state_events);
+                if let TerminalState::Exited { exit_code, signal } = state {
+                    lifecycle.emit(LifecycleEvent::Exited {
+                        terminal_ref: TerminalRef {
+                            terminal_id: handle.terminal_id,
+                            incarnation,
+                        },
+                        exit_code,
+                        signal,
+                    });
+                }
             }
         }
     }
@@ -1522,6 +1892,9 @@ fn process_vt_bytes(
     write_queue: &mut WriteQueue,
     handle: &TerminalHandle,
     event_seq: &mut u64,
+    actor_meta: &mut ActorMetadata,
+    shell_pid: Option<u32>,
+    lifecycle: &LifecycleBus,
     vt_dirty: &mut bool,
     last_bg_epoch: &mut u64,
     last_sync_at: &mut tokio::time::Instant,
@@ -1534,6 +1907,37 @@ fn process_vt_bytes(
     }
     // Emit ordered one-shot events immediately even if visual updates are coalesced or paused!
     handle.emit_events(incarnation, event_seq, step.events);
+
+    let tref = TerminalRef {
+        terminal_id: handle.terminal_id,
+        incarnation,
+    };
+    if let Some(new_title) = step.title_changed {
+        if new_title != actor_meta.last_emitted_title {
+            actor_meta.last_emitted_title = new_title.clone();
+            {
+                let mut meta = handle.meta.write().unwrap_or_else(|e| e.into_inner());
+                meta.title = new_title.clone();
+            }
+            lifecycle.emit(LifecycleEvent::TitleChanged {
+                terminal_ref: tref,
+                title: new_title,
+            });
+        }
+    }
+    if let Some(new_cwd) = step.pwd_changed {
+        actor_meta.osc7_proc_cwd = shell_pid.and_then(lookup_proc_cwd);
+        actor_meta.osc7_cwd = Some(new_cwd.clone());
+        actor_meta.last_known_cwd = new_cwd.clone();
+        if new_cwd != actor_meta.last_emitted_cwd {
+            actor_meta.last_emitted_cwd = new_cwd.clone();
+            lifecycle.emit(LifecycleEvent::CwdChanged {
+                terminal_ref: tref,
+                cwd: new_cwd,
+            });
+        }
+    }
+
     *vt_dirty = true;
     handle.grid_stale.store(true, Ordering::Release);
 
@@ -1606,6 +2010,8 @@ async fn drain_remaining_pty(
     write_queue: &mut WriteQueue,
     handle: &TerminalHandle,
     event_seq: &mut u64,
+    actor_meta: &mut ActorMetadata,
+    lifecycle: &LifecycleBus,
     vt_dirty: &mut bool,
     last_bg_epoch: &mut u64,
     last_sync_at: &mut tokio::time::Instant,
@@ -1629,6 +2035,9 @@ async fn drain_remaining_pty(
                     write_queue,
                     handle,
                     event_seq,
+                    actor_meta,
+                    None,
+                    lifecycle,
                     vt_dirty,
                     last_bg_epoch,
                     last_sync_at,

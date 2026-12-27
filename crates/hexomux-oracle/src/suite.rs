@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::net::UnixStream;
@@ -9,10 +10,10 @@ use std::time::{Duration, Instant};
 use hexomux_proto::{
     connect_unix_stream, read_frame, write_frame, Capabilities, CellAttrs, CellContent, CellWidth,
     ClipboardTarget, Color, CursorShape, ErrorCode, FragmentReassembler, Frame, FrameFlags,
-    FrameHeader, FramedConn, GridRow, Incarnation, KeyCode, KeyEventKind, Message, Modifiers,
-    MouseButton, MouseEventKind, MouseTrackingMode, Opcode, ProgressState, ProtocolError,
-    ScreenKind, ScrollbackAnchor, SignalKind, SubscribeFlags, SubscriptionPriority, TerminalEvent,
-    TerminalId, TerminalModes, TerminalRef, TerminalState, WaitStatus,
+    FrameHeader, FramedConn, GridRow, Incarnation, KeyCode, KeyEventKind, LifecycleEvent, Message,
+    Modifiers, MouseButton, MouseEventKind, MouseTrackingMode, Opcode, ProgressState,
+    ProtocolError, ScreenKind, ScrollbackAnchor, SignalKind, SubscribeFlags, SubscriptionPriority,
+    TerminalEvent, TerminalId, TerminalModes, TerminalRef, TerminalState, WaitStatus,
     DEFAULT_MAX_FRAME_PAYLOAD_LEN, MAX_PASTE_LEN, MIN_FRAME_PAYLOAD_LEN, PROTOCOL_VERSION_V1,
 };
 use rustix::process::{kill_process, test_kill_process, Pid, Signal};
@@ -472,6 +473,18 @@ pub fn run_suite(cfg: &OracleConfig) -> Vec<CheckOutcome> {
         (
             "capability_downgrade_and_negative_matrix",
             check_capability_downgrade_and_negative_matrix,
+        ),
+        (
+            "pty_self_identity_env_and_secret_hygiene",
+            check_pty_self_identity_env_and_secret_hygiene,
+        ),
+        (
+            "terminal_metadata_describe_labels_and_cwd_checkpoint",
+            check_terminal_metadata_describe_labels_and_cwd_checkpoint,
+        ),
+        (
+            "ownership_takeover_and_lifecycle_push_stream",
+            check_ownership_takeover_and_lifecycle_push_stream,
         ),
     ];
 
@@ -1581,16 +1594,34 @@ fn check_daemon_restart_manifest_restorable(cfg: &OracleConfig) -> Result<String
     if r0.terminal_ref != tref1
         || r0.cols != 96
         || r0.rows != 32
-        || r0.state
+        || r0.state != TerminalState::Restorable
+    {
+        return Err(format!(
+            "restored terminal descriptor mismatch (must be Restorable with CAP_RESTORABLE_STATE): {r0:?}"
+        ));
+    }
+
+    // Legacy client without CAP_RESTORABLE_STATE must receive Exited { None, None } for backward compatibility!
+    let mut legacy_client =
+        OracleConn::connect(&sock, Capabilities::V1_BASE, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let legacy_list = legacy_client.rpc(&Message::TerminalList, None)?;
+    let legacy_restored = match legacy_list {
+        Message::TerminalListResponse { terminals } => terminals,
+        other => return Err(format!("expected legacy list resp, got {other:?}")),
+    };
+    if legacy_restored.len() != 1
+        || legacy_restored[0].state
             != (TerminalState::Exited {
                 exit_code: None,
                 signal: None,
             })
     {
         return Err(format!(
-            "restored terminal descriptor mismatch (must be Exited/restorable): {r0:?}"
+            "legacy client without CAP_RESTORABLE_STATE should see Exited{{None,None}}, got {:?}",
+            legacy_restored
         ));
     }
+    drop(legacy_client);
 
     // 3. Explicitly respawn with EMPTY argv/cwd/env -> must restore saved descriptor!
     let respawn_resp = client2.rpc(
@@ -4359,4 +4390,769 @@ termios.tcsetattr(fd, termios.TCSADRAIN, old)
     )?;
     daemon.stop_gracefully()?;
     Ok("unsupported-capability rejection, corrupt wire isolation, and hyperlink/Kitty downgrade verified".into())
+}
+
+fn check_pty_self_identity_env_and_secret_hygiene(cfg: &OracleConfig) -> Result<String, String> {
+    let ws = TempWorkspace::new("self-id-env")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest_path = ws.path("manifest.json");
+    let dump_path = ws.path("env_dump.txt");
+
+    let mut daemon = ExternalDaemon::start_with_args(
+        &cfg.daemon_bin,
+        &sock,
+        &manifest_path,
+        &["--manifest-exclude-env", "TEMP_PREFIX_*"],
+    )?;
+    let mut client =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+
+    let dump_script = format!(
+        "printf 'TID=%s\\nINC=%s\\nSOCK=%s\\nEPH=%s\\nKEY=%s\\nPREF=%s\\nKEEP=%s\\nMETA=%s\\n' \
+         \"$HEXOMUX_TERMINAL_ID\" \"$HEXOMUX_INCARNATION\" \"$HEXOMUX_SOCKET\" \
+         \"$MY_EPHEMERAL\" \"$OPENAI_API_KEY\" \"$TEMP_PREFIX_FOO\" \"$CUSTOM_KEEP\" \"$HEXOMUX_EPHEMERAL_ENV\" \
+         > '{}'; sleep 30",
+        dump_path.display()
+    );
+
+    let tref = match client.rpc(
+        &Message::TerminalCreate {
+            cols: 80,
+            rows: 24,
+            argv: vec!["/bin/sh".into(), "-c".into(), dump_script.clone()],
+            cwd: Some(ws.root.to_string_lossy().into_owned()),
+            env: vec![
+                ("HEXOMUX_TERMINAL_ID".into(), "999999".into()),
+                ("HEXOMUX_INCARNATION".into(), "888888".into()),
+                ("HEXOMUX_SOCKET".into(), "/spoofed/path.sock".into()),
+                ("HEXOMUX_EPHEMERAL_ENV".into(), "MY_EPHEMERAL".into()),
+                ("MY_EPHEMERAL".into(), "ephemeral-val-1".into()),
+                ("OPENAI_API_KEY".into(), "sk-super-secret".into()),
+                ("TEMP_PREFIX_FOO".into(), "excluded-by-cli".into()),
+                ("CUSTOM_KEEP".into(), "persisted-value".into()),
+            ],
+        },
+        None,
+    )? {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected TerminalCreateResponse, got {other:?}")),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !dump_path.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let dumped = fs::read_to_string(&dump_path)
+        .map_err(|e| format!("failed to read initial env dump: {e}"))?;
+    let expected_sock = sock.to_string_lossy();
+    for needle in [
+        format!("TID={}", tref.terminal_id.0),
+        "INC=1".to_string(),
+        format!("SOCK={expected_sock}"),
+        "EPH=ephemeral-val-1".to_string(),
+        "KEY=sk-super-secret".to_string(),
+        "PREF=excluded-by-cli".to_string(),
+        "KEEP=persisted-value".to_string(),
+        "META=\n".to_string(),
+    ] {
+        if !dumped.contains(&needle) {
+            return Err(format!("missing `{needle}` in child env dump:\n{dumped}"));
+        }
+    }
+
+    // Verify manifest.json persisted ONLY CUSTOM_KEEP and excluded secrets, ephemeral vars, and self-identity vars
+    let raw_manifest =
+        fs::read_to_string(&manifest_path).map_err(|e| format!("failed to read manifest: {e}"))?;
+    let parsed_manifest: serde_json::Value =
+        serde_json::from_str(&raw_manifest).map_err(|e| format!("invalid manifest JSON: {e}"))?;
+    let manifest_env = parsed_manifest["terminals"][0]["env"]
+        .as_array()
+        .ok_or_else(|| format!("manifest.terminals[0].env missing:\n{raw_manifest}"))?;
+    let env_json = serde_json::to_string(manifest_env).unwrap_or_default();
+    if manifest_env.len() != 1
+        || manifest_env[0][0].as_str() != Some("CUSTOM_KEEP")
+        || manifest_env[0][1].as_str() != Some("persisted-value")
+    {
+        return Err(format!(
+            "expected manifest env to contain ONLY CUSTOM_KEEP=persisted-value, got {env_json}"
+        ));
+    }
+    for forbidden_value in [
+        "ephemeral-val-1",
+        "sk-super-secret",
+        "excluded-by-cli",
+        "/spoofed/path.sock",
+    ] {
+        if raw_manifest.contains(forbidden_value) {
+            return Err(format!(
+                "secret/ephemeral/spoofed value `{forbidden_value}` leaked into manifest:\n{raw_manifest}"
+            ));
+        }
+    }
+
+    // Respawn and verify HEXOMUX_INCARNATION increments to 2 while TID and SOCKET remain authoritative
+    let _ = fs::remove_file(&dump_path);
+    let tref2 = match client.rpc(
+        &Message::TerminalRespawn {
+            terminal_ref: tref,
+            argv: vec![],
+            cwd: None,
+            env: vec![],
+        },
+        None,
+    )? {
+        Message::TerminalRespawnResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected TerminalRespawnResponse, got {other:?}")),
+    };
+    if tref2.terminal_id != tref.terminal_id || tref2.incarnation.0 != 2 {
+        return Err(format!("unexpected respawned ref: {tref2:?}"));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !dump_path.exists() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let dumped2 = fs::read_to_string(&dump_path)
+        .map_err(|e| format!("failed to read respawn env dump: {e}"))?;
+    for needle in [
+        format!("TID={}", tref.terminal_id.0),
+        "INC=2".to_string(),
+        format!("SOCK={expected_sock}"),
+        "KEEP=persisted-value".to_string(),
+        "EPH=\n".to_string(),
+        "KEY=\n".to_string(),
+    ] {
+        if !dumped2.contains(&needle) {
+            return Err(format!(
+                "missing `{needle}` in respawn env dump:\n{dumped2}"
+            ));
+        }
+    }
+
+    client.close_terminal(tref2)?;
+    daemon.stop_gracefully()?;
+    Ok("PTY self-identity env injection (create+respawn) and manifest secret/ephemeral exclusion verified".into())
+}
+
+fn check_terminal_metadata_describe_labels_and_cwd_checkpoint(
+    cfg: &OracleConfig,
+) -> Result<String, String> {
+    let ws = TempWorkspace::new("metadata")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest_path = ws.path("manifest.json");
+    let dir_a = ws.path("dir_a");
+    let dir_b = ws.path("dir_b");
+    let dir_c = ws.path("dir_c");
+    fs::create_dir_all(&dir_a).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir_b).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir_c).map_err(|e| e.to_string())?;
+
+    let mut daemon1 = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest_path)?;
+
+    // 1. Legacy client without CAP_TERMINAL_METADATA must be rejected cleanly
+    let mut legacy =
+        OracleConn::connect(&sock, Capabilities::V1_BASE, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let err_desc = legacy.rpc_expect_error(&Message::TerminalDescribe {
+        terminal_id: TerminalId(1001),
+        incarnation: None,
+    })?;
+    if err_desc != ErrorCode::CapabilityNotNegotiated {
+        return Err(format!(
+            "expected CapabilityNotNegotiated for TerminalDescribe, got {err_desc:?}"
+        ));
+    }
+    let err_lbl = legacy.rpc_expect_error(&Message::TerminalSetLabels {
+        terminal_id: TerminalId(1001),
+        incarnation: None,
+        replace: false,
+        set: BTreeMap::new(),
+        remove: vec![],
+    })?;
+    if err_lbl != ErrorCode::CapabilityNotNegotiated {
+        return Err(format!(
+            "expected CapabilityNotNegotiated for TerminalSetLabels, got {err_lbl:?}"
+        ));
+    }
+    drop(legacy);
+
+    // 2. Client with ALL_V1 spawns an interactive shell in dir_a
+    let mut client =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let tref = match client.rpc(
+        &Message::TerminalCreate {
+            cols: 80,
+            rows: 24,
+            argv: vec!["/bin/sh".into()],
+            cwd: Some(dir_a.to_string_lossy().into_owned()),
+            env: vec![
+                ("PS1".into(), "META$ ".into()),
+                ("HEXOMUX_LABEL_role".into(), "initial".into()),
+                ("HEXOMUX_LABEL_dropme".into(), "bye".into()),
+            ],
+        },
+        None,
+    )? {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected TerminalCreateResponse, got {other:?}")),
+    };
+
+    // Wait briefly for shell to start, check initial metadata (owner_connected=false, subscriber_count=0)
+    let details0 = match client.rpc(
+        &Message::TerminalDescribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+        },
+        None,
+    )? {
+        Message::TerminalDescribeResponse { details } => details,
+        other => return Err(format!("expected TerminalDescribeResponse, got {other:?}")),
+    };
+    if details0.shell_pid.is_none()
+        || details0.foreground_pid.is_none()
+        || details0.foreground_comm.is_none()
+        || details0.argv != vec!["/bin/sh".to_string()]
+        || details0.labels.get("role").map(String::as_str) != Some("initial")
+        || details0.owner_connected
+        || details0.subscriber_count != 0
+    {
+        return Err(format!("unexpected initial details: {details0:?}"));
+    }
+
+    // Attach owner + read-only observer and verify owner_connected=true, subscriber_count=2
+    let mut owner_grid = WireGrid::default();
+    client.rpc(
+        &Message::Subscribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 120,
+            flags: SubscribeFlags(SubscribeFlags::REQUEST_INITIAL_SNAPSHOT),
+        },
+        Some(&mut owner_grid),
+    )?;
+    let mut obs = OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    obs.rpc(
+        &Message::Subscribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            priority: SubscriptionPriority::Low,
+            max_fps: 30,
+            flags: SubscribeFlags(
+                SubscribeFlags::REQUEST_INITIAL_SNAPSHOT | SubscribeFlags::READ_ONLY,
+            ),
+        },
+        None,
+    )?;
+
+    // cd into dir_b WITHOUT OSC 7 -> verify OS /proc lookup returns dir_b!
+    client.rpc(
+        &Message::InputText {
+            terminal_ref: tref,
+            text: format!("cd '{}' && echo AT_DIR_B\n", dir_b.display()),
+        },
+        Some(&mut owner_grid),
+    )?;
+    client.wait_grid(&mut owner_grid, Duration::from_secs(4), |g| {
+        g.contains_text("AT_DIR_B")
+    })?;
+
+    let details_b = match client.rpc(
+        &Message::TerminalDescribe {
+            terminal_id: tref.terminal_id,
+            incarnation: None,
+        },
+        Some(&mut owner_grid),
+    )? {
+        Message::TerminalDescribeResponse { details } => details,
+        other => return Err(format!("expected TerminalDescribeResponse, got {other:?}")),
+    };
+    let canon_b = fs::canonicalize(&dir_b).unwrap_or_else(|_| dir_b.clone());
+    let canon_got_b =
+        fs::canonicalize(&details_b.cwd).unwrap_or_else(|_| PathBuf::from(&details_b.cwd));
+    if canon_got_b != canon_b || !details_b.owner_connected || details_b.subscriber_count != 2 {
+        return Err(format!(
+            "expected live cwd={canon_b:?}, owner=true, subs=2; got {details_b:?}"
+        ));
+    }
+
+    // Emit OSC 7 -> verify TERMINAL_DESCRIBE picks up OSC 7 path
+    client.rpc(
+        &Message::InputText {
+            terminal_ref: tref,
+            text: "printf '\\033]7;file://localhost/tmp/osc7-meta-dir\\007OSC7_OK\\n'\n".into(),
+        },
+        Some(&mut owner_grid),
+    )?;
+    client.wait_grid(&mut owner_grid, Duration::from_secs(4), |g| {
+        g.contains_text("OSC7_OK")
+    })?;
+    let details_osc7 = match client.rpc(
+        &Message::TerminalDescribe {
+            terminal_id: tref.terminal_id,
+            incarnation: None,
+        },
+        Some(&mut owner_grid),
+    )? {
+        Message::TerminalDescribeResponse { details } => details,
+        other => return Err(format!("expected TerminalDescribeResponse, got {other:?}")),
+    };
+    if details_osc7.cwd != "/tmp/osc7-meta-dir" {
+        return Err(format!(
+            "expected OSC 7 cwd /tmp/osc7-meta-dir, got {:?}",
+            details_osc7.cwd
+        ));
+    }
+
+    // Mutate labels via TERMINAL_SET_LABELS (merge + remove) and verify describe + manifest
+    let mut set_map = BTreeMap::new();
+    set_map.insert("role".into(), "agent".into());
+    set_map.insert("plan".into(), "shl-103".into());
+    client.rpc(
+        &Message::TerminalSetLabels {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            replace: false,
+            set: set_map,
+            remove: vec!["dropme".into()],
+        },
+        Some(&mut owner_grid),
+    )?;
+    let details_lbl = match client.rpc(
+        &Message::TerminalDescribe {
+            terminal_id: tref.terminal_id,
+            incarnation: None,
+        },
+        Some(&mut owner_grid),
+    )? {
+        Message::TerminalDescribeResponse { details } => details,
+        other => return Err(format!("expected TerminalDescribeResponse, got {other:?}")),
+    };
+    if details_lbl.labels.get("role").map(String::as_str) != Some("agent")
+        || details_lbl.labels.get("plan").map(String::as_str) != Some("shl-103")
+        || details_lbl.labels.contains_key("dropme")
+    {
+        return Err(format!(
+            "unexpected labels after merge/remove: {:?}",
+            details_lbl.labels
+        ));
+    }
+
+    // cd into dir_c and gracefully shut down daemon -> manifest cwd MUST checkpoint to dir_c!
+    client.rpc(
+        &Message::InputText {
+            terminal_ref: tref,
+            text: format!("cd '{}' && echo AT_DIR_C\n", dir_c.display()),
+        },
+        Some(&mut owner_grid),
+    )?;
+    client.wait_grid(&mut owner_grid, Duration::from_secs(4), |g| {
+        g.contains_text("AT_DIR_C")
+    })?;
+
+    drop(obs);
+    drop(client);
+    daemon1.stop_gracefully()?;
+
+    let raw_manifest = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read checkpointed manifest: {e}"))?;
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw_manifest).map_err(|e| format!("invalid manifest JSON: {e}"))?;
+    let saved_cwd = parsed["terminals"][0]["cwd"].as_str().unwrap_or("");
+    let canon_c = fs::canonicalize(&dir_c).unwrap_or_else(|_| dir_c.clone());
+    let canon_saved = fs::canonicalize(saved_cwd).unwrap_or_else(|_| PathBuf::from(saved_cwd));
+    if canon_saved != canon_c {
+        return Err(format!(
+            "manifest cwd not updated on shutdown: expected {canon_c:?}, got {saved_cwd:?}"
+        ));
+    }
+    if parsed["terminals"][0]["labels"]["plan"].as_str() != Some("shl-103")
+        || !parsed["terminals"][0]["labels"]["dropme"].is_null()
+    {
+        return Err(format!(
+            "manifest labels not persisted after TERMINAL_SET_LABELS: {raw_manifest}"
+        ));
+    }
+
+    Ok("CAP_TERMINAL_METADATA (live /proc + OSC 7 cwd, PIDs/comm/argv, mutable labels, shutdown cwd checkpoint) verified".into())
+}
+
+fn check_ownership_takeover_and_lifecycle_push_stream(
+    cfg: &OracleConfig,
+) -> Result<String, String> {
+    let ws = TempWorkspace::new("owner-lifecycle")?;
+    let sock = ws.path("hexomux.sock");
+    let manifest_path = ws.path("manifest.json");
+    let mut daemon = ExternalDaemon::start(&cfg.daemon_bin, &sock, &manifest_path)?;
+
+    // 1. Negative capability gating checks for TAKE_OWNERSHIP & SUBSCRIBE_LIFECYCLE
+    let mut legacy =
+        OracleConn::connect(&sock, Capabilities::V1_BASE, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let err_lc = legacy.rpc_expect_error(&Message::SubscribeLifecycle)?;
+    if err_lc != ErrorCode::CapabilityNotNegotiated {
+        return Err(format!(
+            "expected CapabilityNotNegotiated for SubscribeLifecycle, got {err_lc:?}"
+        ));
+    }
+    let err_take = legacy.rpc_expect_error(&Message::Subscribe {
+        terminal_id: TerminalId(1001),
+        incarnation: None,
+        priority: SubscriptionPriority::High,
+        max_fps: 60,
+        flags: SubscribeFlags(SubscribeFlags::TAKE_OWNERSHIP),
+    })?;
+    if err_take != ErrorCode::CapabilityNotNegotiated {
+        return Err(format!(
+            "expected CapabilityNotNegotiated for TAKE_OWNERSHIP, got {err_take:?}"
+        ));
+    }
+    drop(legacy);
+
+    // 2. Subscribe lifecycle watcher BEFORE creating any terminal
+    let mut watcher =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    watcher.rpc(&Message::SubscribeLifecycle, None)?;
+
+    let mut client_a =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let mut client_b =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+    let mut client_c =
+        OracleConn::connect(&sock, Capabilities::ALL_V1, DEFAULT_MAX_FRAME_PAYLOAD_LEN)?;
+
+    let tref = match client_a.rpc(
+        &Message::TerminalCreate {
+            cols: 80,
+            rows: 24,
+            argv: vec!["/bin/sh".into()],
+            cwd: Some(ws.root.to_string_lossy().into_owned()),
+            env: vec![("PS1".into(), "LC$ ".into())],
+        },
+        None,
+    )? {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected TerminalCreateResponse, got {other:?}")),
+    };
+
+    // Invalid TAKE_OWNERSHIP combinations must be rejected with InvalidArgument
+    let err_ro = client_b.rpc_expect_error(&Message::Subscribe {
+        terminal_id: tref.terminal_id,
+        incarnation: Some(tref.incarnation),
+        priority: SubscriptionPriority::High,
+        max_fps: 60,
+        flags: SubscribeFlags(SubscribeFlags::TAKE_OWNERSHIP | SubscribeFlags::READ_ONLY),
+    })?;
+    if err_ro != ErrorCode::InvalidArgument {
+        return Err(format!(
+            "expected InvalidArgument for TAKE_OWNERSHIP|READ_ONLY, got {err_ro:?}"
+        ));
+    }
+
+    // Client A acquires initial ownership; Client C attaches as read-only observer
+    let mut grid_a = WireGrid::default();
+    let sub_a = client_a.rpc(
+        &Message::Subscribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 120,
+            flags: SubscribeFlags(
+                SubscribeFlags::REQUEST_INITIAL_SNAPSHOT | SubscribeFlags::INCLUDE_EVENTS,
+            ),
+        },
+        Some(&mut grid_a),
+    )?;
+    if !matches!(
+        sub_a,
+        Message::SubscribeResponse {
+            priority: SubscriptionPriority::High,
+            ..
+        }
+    ) {
+        return Err(format!("Client A expected High ownership, got {sub_a:?}"));
+    }
+
+    let mut grid_c = WireGrid::default();
+    client_c.rpc(
+        &Message::Subscribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            priority: SubscriptionPriority::Normal,
+            max_fps: 60,
+            flags: SubscribeFlags(
+                SubscribeFlags::REQUEST_INITIAL_SNAPSHOT
+                    | SubscribeFlags::INCLUDE_EVENTS
+                    | SubscribeFlags::READ_ONLY,
+            ),
+        },
+        Some(&mut grid_c),
+    )?;
+
+    // Client B explicitly takes over ownership via TAKE_OWNERSHIP!
+    let mut grid_b = WireGrid::default();
+    let sub_b = client_b.rpc(
+        &Message::Subscribe {
+            terminal_id: tref.terminal_id,
+            incarnation: Some(tref.incarnation),
+            priority: SubscriptionPriority::High,
+            max_fps: 120,
+            flags: SubscribeFlags(
+                SubscribeFlags::REQUEST_INITIAL_SNAPSHOT
+                    | SubscribeFlags::INCLUDE_EVENTS
+                    | SubscribeFlags::TAKE_OWNERSHIP,
+            ),
+        },
+        Some(&mut grid_b),
+    )?;
+    if !matches!(
+        sub_b,
+        Message::SubscribeResponse {
+            priority: SubscriptionPriority::High,
+            ..
+        }
+    ) {
+        return Err(format!("Client B expected High takeover, got {sub_b:?}"));
+    }
+
+    // Client A must receive OwnershipChanged { owner_connected: true, is_owner: false }
+    let wait_ownership = |conn: &mut OracleConn,
+                          expected_connected: bool,
+                          expected_is_owner: bool|
+     -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let _ = conn
+            .conn
+            .stream()
+            .set_read_timeout(Some(Duration::from_millis(50)));
+        let res = loop {
+            if Instant::now() >= deadline {
+                break Err(format!(
+                    "timed out waiting for OwnershipChanged({expected_connected}, {expected_is_owner})"
+                ));
+            }
+            match conn.conn.recv_message() {
+                Ok((
+                    _,
+                    Message::TerminalEvent {
+                        event:
+                            TerminalEvent::OwnershipChanged {
+                                owner_connected,
+                                is_owner,
+                            },
+                        ..
+                    },
+                )) => {
+                    if owner_connected == expected_connected && is_owner == expected_is_owner {
+                        break Ok(());
+                    }
+                }
+                Ok(_) => continue,
+                Err(ProtocolError::Io(ref e))
+                    if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+                {
+                    continue;
+                }
+                Err(e) => break Err(format!("recv error waiting for OwnershipChanged: {e}")),
+            }
+        };
+        let _ = conn
+            .conn
+            .stream()
+            .set_read_timeout(Some(Duration::from_secs(5)));
+        res
+    };
+
+    wait_ownership(&mut client_a, true, false)?;
+    wait_ownership(&mut client_c, true, false)?;
+
+    // Demoted Client A must now be rejected with ReadOnly on both INPUT and RESIZE!
+    let err_a_in = client_a.rpc_expect_error(&Message::InputText {
+        terminal_ref: tref,
+        text: "denied\n".into(),
+    })?;
+    let err_a_rsz = client_a.rpc_expect_error(&Message::Resize {
+        terminal_ref: tref,
+        cols: 90,
+        rows: 25,
+        cell_width_px: 0,
+        cell_height_px: 0,
+    })?;
+    if err_a_in != ErrorCode::ReadOnly || err_a_rsz != ErrorCode::ReadOnly {
+        return Err(format!(
+            "demoted Client A should get ReadOnly, got input={err_a_in:?}, resize={err_a_rsz:?}"
+        ));
+    }
+
+    // New owner Client B can resize and send title + OSC 7 cwd + exit 7!
+    client_b.rpc(
+        &Message::Resize {
+            terminal_ref: tref,
+            cols: 84,
+            rows: 24,
+            cell_width_px: 0,
+            cell_height_px: 0,
+        },
+        Some(&mut grid_b),
+    )?;
+    client_b.rpc(
+        &Message::InputText {
+            terminal_ref: tref,
+            text:
+                "printf '\\033]2;lc-title\\007\\033]7;file://localhost/tmp/lc-cwd\\007'; exit 7\n"
+                    .into(),
+        },
+        Some(&mut grid_b),
+    )?;
+
+    // Wait for Client B's terminal exit
+    let wait_resp = client_b.rpc(
+        &Message::TerminalWait {
+            terminal_ref: tref,
+            timeout_ms: 4000,
+        },
+        Some(&mut grid_b),
+    )?;
+    if !matches!(
+        wait_resp,
+        Message::TerminalWaitResponse {
+            status: WaitStatus::Exited {
+                exit_code: Some(7),
+                ..
+            },
+            ..
+        }
+    ) {
+        return Err(format!("expected exit_code 7, got {wait_resp:?}"));
+    }
+
+    // Client B unsubscribes -> Client A receives OwnershipChanged { owner_connected: false, is_owner: false }
+    client_b.rpc(
+        &Message::Unsubscribe {
+            terminal_id: tref.terminal_id,
+        },
+        None,
+    )?;
+    wait_ownership(&mut client_a, false, false)?;
+
+    // Respawn and close terminal to trigger Respawned + Closed lifecycle events
+    let tref2 = match client_b.rpc(
+        &Message::TerminalRespawn {
+            terminal_ref: tref,
+            argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            cwd: None,
+            env: vec![],
+        },
+        None,
+    )? {
+        Message::TerminalRespawnResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected TerminalRespawnResponse, got {other:?}")),
+    };
+    client_b.close_terminal(tref2)?;
+
+    // Drain lifecycle watcher and assert all 6 lifecycle event kinds arrived in monotonic seq order!
+    let mut saw_created = false;
+    let mut saw_title = false;
+    let mut saw_cwd = false;
+    let mut saw_exited = false;
+    let mut saw_respawned = false;
+    let mut saw_closed = false;
+    let mut last_seq = 0u64;
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let _ = watcher
+        .conn
+        .stream()
+        .set_read_timeout(Some(Duration::from_millis(50)));
+    while Instant::now() < deadline
+        && !(saw_created && saw_title && saw_cwd && saw_exited && saw_respawned && saw_closed)
+    {
+        match watcher.conn.recv_message() {
+            Ok((_, Message::LifecycleEvent { seq, event })) => {
+                if seq <= last_seq {
+                    return Err(format!("non-monotonic lifecycle seq {seq} <= {last_seq}"));
+                }
+                last_seq = seq;
+                match event {
+                    LifecycleEvent::Created { info } if info.terminal_ref == tref => {
+                        saw_created = true;
+                    }
+                    LifecycleEvent::TitleChanged {
+                        terminal_ref,
+                        title,
+                    } if terminal_ref == tref && title == "lc-title" => {
+                        saw_title = true;
+                    }
+                    LifecycleEvent::CwdChanged { terminal_ref, cwd }
+                        if terminal_ref == tref && cwd == "/tmp/lc-cwd" =>
+                    {
+                        saw_cwd = true;
+                    }
+                    LifecycleEvent::Exited {
+                        terminal_ref,
+                        exit_code: Some(7),
+                        ..
+                    } if terminal_ref == tref => {
+                        saw_exited = true;
+                    }
+                    LifecycleEvent::Respawned { info } if info.terminal_ref == tref2 => {
+                        saw_respawned = true;
+                    }
+                    LifecycleEvent::Closed { terminal_ref } if terminal_ref == tref2 => {
+                        saw_closed = true;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(_) => continue,
+            Err(ProtocolError::Io(ref e))
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                continue;
+            }
+            Err(e) => return Err(format!("lifecycle watcher recv failed: {e}")),
+        }
+    }
+    let _ = watcher
+        .conn
+        .stream()
+        .set_read_timeout(Some(Duration::from_secs(5)));
+
+    if !(saw_created && saw_title && saw_cwd && saw_exited && saw_respawned && saw_closed) {
+        return Err(format!(
+            "missing lifecycle events: created={saw_created} title={saw_title} cwd={saw_cwd} exited={saw_exited} respawned={saw_respawned} closed={saw_closed}"
+        ));
+    }
+
+    // UnsubscribeLifecycle stops subsequent pushes
+    watcher.rpc(&Message::UnsubscribeLifecycle, None)?;
+    let tref3 = match client_b.rpc(
+        &Message::TerminalCreate {
+            cols: 80,
+            rows: 24,
+            argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            cwd: Some(ws.root.to_string_lossy().into_owned()),
+            env: vec![],
+        },
+        None,
+    )? {
+        Message::TerminalCreateResponse { info } => info.terminal_ref,
+        other => return Err(format!("expected TerminalCreateResponse, got {other:?}")),
+    };
+    client_b.close_terminal(tref3)?;
+    let pong = watcher.rpc(
+        &Message::Ping {
+            nonce: 99,
+            timestamp_us: 0,
+        },
+        None,
+    )?;
+    if !matches!(pong, Message::Pong { nonce: 99, .. }) {
+        return Err(format!("expected Pong(99), got {pong:?}"));
+    }
+
+    drop(client_a);
+    drop(client_b);
+    drop(client_c);
+    drop(watcher);
+    daemon.stop_gracefully()?;
+    Ok("TAKE_OWNERSHIP takeover/demotion, OwnershipChanged push, and CAP_LIFECYCLE_EVENTS stream verified".into())
 }

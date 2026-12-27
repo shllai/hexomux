@@ -1,13 +1,15 @@
+use std::collections::BTreeMap;
+
 use crate::error::{ErrorCode, ProtocolError};
 use crate::frame::{fragment_payload, Frame, ReassembledMessage, MAX_FRAME_PAYLOAD_LEN};
 use crate::types::{
-    validate_grid_dims, Capabilities, CursorState, DirtyRow, GridRow, Incarnation, KeyCode,
-    KeyEventKind, Modifiers, MouseButton, MouseEventKind, ScreenKind, ScrollbackAnchor,
-    ScrollbackPageFlags, SignalKind, SubscribeFlags, SubscriptionPriority, TerminalEvent,
-    TerminalId, TerminalInfo, TerminalModes, TerminalRef, TerminalState, WaitStatus,
-    MAX_ARGV_COUNT, MAX_ARG_STR_LEN, MAX_ENV_COUNT, MAX_ERROR_MSG_LEN, MAX_PASTE_LEN,
-    MAX_PEER_NAME_LEN, MAX_SCROLLBACK_PAGE_ROWS, MAX_TERMINAL_LIST_LEN, MAX_TEXT_INPUT_LEN,
-    MAX_TITLE_LEN,
+    decode_labels_map, encode_labels_map, validate_grid_dims, Capabilities, CursorState, DirtyRow,
+    GridRow, Incarnation, KeyCode, KeyEventKind, LifecycleEvent, Modifiers, MouseButton,
+    MouseEventKind, ScreenKind, ScrollbackAnchor, ScrollbackPageFlags, SignalKind, SubscribeFlags,
+    SubscriptionPriority, TerminalDetails, TerminalEvent, TerminalId, TerminalInfo, TerminalModes,
+    TerminalRef, TerminalState, WaitStatus, MAX_ARGV_COUNT, MAX_ARG_STR_LEN, MAX_ENV_COUNT,
+    MAX_ERROR_MSG_LEN, MAX_LABELS_COUNT, MAX_LABEL_KEY_LEN, MAX_PASTE_LEN, MAX_PEER_NAME_LEN,
+    MAX_SCROLLBACK_PAGE_ROWS, MAX_TERMINAL_LIST_LEN, MAX_TEXT_INPUT_LEN, MAX_TITLE_LEN,
 };
 use crate::wire::{WireReader, WireWriter};
 
@@ -62,6 +64,16 @@ pub enum Opcode {
     TerminalEvent = 0x0601,
     InputMouse = 0x0602,
     InputFocus = 0x0603,
+
+    // 0x0700..=0x07FF: Capability-Gated Terminal Metadata
+    TerminalDescribe = 0x0701,
+    TerminalDescribeResponse = 0x0702,
+    TerminalSetLabels = 0x0703,
+
+    // 0x0800..=0x08FF: Capability-Gated Global Lifecycle Push Stream
+    SubscribeLifecycle = 0x0801,
+    UnsubscribeLifecycle = 0x0802,
+    LifecycleEvent = 0x0803,
 }
 
 impl Opcode {
@@ -105,6 +117,12 @@ impl Opcode {
             0x0601 => Some(Self::TerminalEvent),
             0x0602 => Some(Self::InputMouse),
             0x0603 => Some(Self::InputFocus),
+            0x0701 => Some(Self::TerminalDescribe),
+            0x0702 => Some(Self::TerminalDescribeResponse),
+            0x0703 => Some(Self::TerminalSetLabels),
+            0x0801 => Some(Self::SubscribeLifecycle),
+            0x0802 => Some(Self::UnsubscribeLifecycle),
+            0x0803 => Some(Self::LifecycleEvent),
             _ => None,
         }
     }
@@ -308,6 +326,34 @@ pub enum Message {
         terminal_ref: TerminalRef,
         focused: bool,
     },
+
+    // --- Capability-Gated Terminal Metadata ---
+    TerminalDescribe {
+        terminal_id: TerminalId,
+        /// `None` describes the current incarnation; `Some` enforces an exact incarnation match.
+        incarnation: Option<Incarnation>,
+    },
+    TerminalDescribeResponse {
+        details: TerminalDetails,
+    },
+    TerminalSetLabels {
+        terminal_id: TerminalId,
+        /// `None` targets the current incarnation; `Some` enforces an exact incarnation match.
+        incarnation: Option<Incarnation>,
+        /// If `true`, replaces all existing labels with `set` (`remove` is ignored).
+        /// If `false`, merges `set` and deletes keys listed in `remove`.
+        replace: bool,
+        set: BTreeMap<String, String>,
+        remove: Vec<String>,
+    },
+
+    // --- Capability-Gated Global Lifecycle Push Stream ---
+    SubscribeLifecycle,
+    UnsubscribeLifecycle,
+    LifecycleEvent {
+        seq: u64,
+        event: LifecycleEvent,
+    },
 }
 
 impl Message {
@@ -347,16 +393,31 @@ impl Message {
             Self::TerminalEvent { .. } => Opcode::TerminalEvent,
             Self::InputMouse { .. } => Opcode::InputMouse,
             Self::InputFocus { .. } => Opcode::InputFocus,
+            Self::TerminalDescribe { .. } => Opcode::TerminalDescribe,
+            Self::TerminalDescribeResponse { .. } => Opcode::TerminalDescribeResponse,
+            Self::TerminalSetLabels { .. } => Opcode::TerminalSetLabels,
+            Self::SubscribeLifecycle => Opcode::SubscribeLifecycle,
+            Self::UnsubscribeLifecycle => Opcode::UnsubscribeLifecycle,
+            Self::LifecycleEvent { .. } => Opcode::LifecycleEvent,
         }
     }
 
     /// Capability bit(s) that MUST have been negotiated for this message to be valid.
     pub const fn required_capability(&self) -> Capabilities {
         match self {
+            Self::Subscribe { flags, .. } if flags.takes_ownership() => {
+                Capabilities::OWNERSHIP_TAKEOVER
+            }
             Self::ScrollbackGet { .. } | Self::ScrollbackPage { .. } => Capabilities::SCROLLBACK,
             Self::TerminalEvent { event, .. } => event.required_capability(),
             Self::InputMouse { .. } => Capabilities::EVENTS_MOUSE,
             Self::InputFocus { .. } => Capabilities::EVENTS_FOCUS,
+            Self::TerminalDescribe { .. }
+            | Self::TerminalDescribeResponse { .. }
+            | Self::TerminalSetLabels { .. } => Capabilities::TERMINAL_METADATA,
+            Self::SubscribeLifecycle | Self::UnsubscribeLifecycle | Self::LifecycleEvent { .. } => {
+                Capabilities::LIFECYCLE_EVENTS
+            }
             _ => Capabilities::NONE,
         }
     }
@@ -406,7 +467,10 @@ impl Message {
                 w.write_u64(*nonce);
                 w.write_u64(*timestamp_us);
             }
-            Self::Ok | Self::TerminalList => {}
+            Self::Ok
+            | Self::TerminalList
+            | Self::SubscribeLifecycle
+            | Self::UnsubscribeLifecycle => {}
             Self::Error {
                 code,
                 terminal_ref,
@@ -785,6 +849,67 @@ impl Message {
             } => {
                 terminal_ref.encode(&mut w);
                 w.write_bool(*focused);
+            }
+            Self::TerminalDescribe {
+                terminal_id,
+                incarnation,
+            } => {
+                w.write_u64(terminal_id.0);
+                match incarnation {
+                    Some(inc) => {
+                        w.write_bool(true);
+                        w.write_u64(inc.0);
+                    }
+                    None => w.write_bool(false),
+                }
+            }
+            Self::TerminalDescribeResponse { details } => {
+                details.encode(&mut w)?;
+            }
+            Self::TerminalSetLabels {
+                terminal_id,
+                incarnation,
+                replace,
+                set,
+                remove,
+            } => {
+                w.write_u64(terminal_id.0);
+                match incarnation {
+                    Some(inc) => {
+                        w.write_bool(true);
+                        w.write_u64(inc.0);
+                    }
+                    None => w.write_bool(false),
+                }
+                w.write_bool(*replace);
+                encode_labels_map(&mut w, set)?;
+                if remove.len() > MAX_LABELS_COUNT {
+                    return Err(ProtocolError::LimitExceeded {
+                        field: "labels.remove",
+                        len: remove.len(),
+                        max: MAX_LABELS_COUNT,
+                    });
+                }
+                w.write_u16(remove.len() as u16);
+                for key in remove {
+                    if key.is_empty() {
+                        return Err(ProtocolError::InvalidValue {
+                            field: "labels.remove[]",
+                            detail: "label key must be non-empty".into(),
+                        });
+                    }
+                    w.write_str_u16("labels.remove[]", key, MAX_LABEL_KEY_LEN)?;
+                }
+            }
+            Self::LifecycleEvent { seq, event } => {
+                if *seq == 0 {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "lifecycle.seq",
+                        detail: "lifecycle seq must be >= 1".into(),
+                    });
+                }
+                w.write_u64(*seq);
+                event.encode(&mut w)?;
             }
         }
         Ok(w.into_bytes())
@@ -1183,6 +1308,70 @@ impl Message {
                 terminal_ref: TerminalRef::decode(&mut r)?,
                 focused: r.read_bool("focus.focused")?,
             },
+            Opcode::TerminalDescribe => {
+                let terminal_id = TerminalId(r.read_u64()?);
+                let incarnation = if r.read_bool("describe.has_incarnation")? {
+                    Some(Incarnation(r.read_u64()?))
+                } else {
+                    None
+                };
+                Self::TerminalDescribe {
+                    terminal_id,
+                    incarnation,
+                }
+            }
+            Opcode::TerminalDescribeResponse => Self::TerminalDescribeResponse {
+                details: TerminalDetails::decode(&mut r)?,
+            },
+            Opcode::TerminalSetLabels => {
+                let terminal_id = TerminalId(r.read_u64()?);
+                let incarnation = if r.read_bool("set_labels.has_incarnation")? {
+                    Some(Incarnation(r.read_u64()?))
+                } else {
+                    None
+                };
+                let replace = r.read_bool("set_labels.replace")?;
+                let set = decode_labels_map(&mut r)?;
+                let remove_count = usize::from(r.read_u16()?);
+                if remove_count > MAX_LABELS_COUNT {
+                    return Err(ProtocolError::LimitExceeded {
+                        field: "labels.remove",
+                        len: remove_count,
+                        max: MAX_LABELS_COUNT,
+                    });
+                }
+                let mut remove = Vec::with_capacity(remove_count);
+                for _ in 0..remove_count {
+                    let key = r.read_str_u16("labels.remove[]", MAX_LABEL_KEY_LEN)?;
+                    if key.is_empty() {
+                        return Err(ProtocolError::InvalidValue {
+                            field: "labels.remove[]",
+                            detail: "label key must be non-empty".into(),
+                        });
+                    }
+                    remove.push(key);
+                }
+                Self::TerminalSetLabels {
+                    terminal_id,
+                    incarnation,
+                    replace,
+                    set,
+                    remove,
+                }
+            }
+            Opcode::SubscribeLifecycle => Self::SubscribeLifecycle,
+            Opcode::UnsubscribeLifecycle => Self::UnsubscribeLifecycle,
+            Opcode::LifecycleEvent => {
+                let seq = r.read_u64()?;
+                if seq == 0 {
+                    return Err(ProtocolError::InvalidValue {
+                        field: "lifecycle.seq",
+                        detail: "lifecycle seq must be >= 1".into(),
+                    });
+                }
+                let event = LifecycleEvent::decode(&mut r)?;
+                Self::LifecycleEvent { seq, event }
+            }
         };
         r.finish()?;
         Ok(msg)
