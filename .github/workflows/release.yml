@@ -26,7 +26,7 @@ jobs:
         include:
           - os: darwin
             arch: arm64
-            runner: macos-15
+            runner: macos-latest
           - os: darwin
             arch: amd64
             runner: macos-15-intel
@@ -40,6 +40,20 @@ jobs:
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
+      - name: Verify native runner architecture
+        run: |
+          set -euo pipefail
+          host_arch="$(uname -m)"
+          case "${{ matrix.arch }}:${host_arch}" in
+            amd64:x86_64|amd64:amd64|arm64:arm64|arm64:aarch64)
+              echo "Confirmed native runner architecture: ${host_arch} (matrix.arch=${{ matrix.arch }})"
+              ;;
+            *)
+              echo "ERROR: Runner architecture '${host_arch}' does not match matrix.arch '${{ matrix.arch }}'." >&2
+              exit 1
+              ;;
+          esac
+
       - name: Checkout
         uses: actions/checkout@v4
 

@@ -124,7 +124,7 @@ Every `v<ver>` GitHub Release publishes 5 assets:
 
 | Asset | Native Runner | Contents (archive root) |
 | --- | --- | --- |
-| `hexomux-<ver>-darwin-arm64.tar.gz` | `macos-15` | `hexomux`, `hexomuxd` |
+| `hexomux-<ver>-darwin-arm64.tar.gz` | `macos-latest` (`arm64`) | `hexomux`, `hexomuxd` |
 | `hexomux-<ver>-darwin-amd64.tar.gz` | `macos-15-intel` | `hexomux`, `hexomuxd` |
 | `hexomux-<ver>-linux-amd64.tar.gz` | `ubuntu-24.04` | `hexomux`, `hexomuxd` |
 | `hexomux-<ver>-linux-arm64.tar.gz` | `ubuntu-24.04-arm` | `hexomux`, `hexomuxd` |
