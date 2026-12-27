@@ -109,3 +109,23 @@ jobs:
 
       - name: Release pipeline scripts, workflow YAML, and tarball/checksums smoke tests
         run: ./scripts/test-release.sh
+
+  # Single stable status check for branch protection ("main protection" ruleset).
+  # Pinning the ruleset to `ci-gate` decouples branch protection from matrix/job
+  # topology. `if: always()` is required so upstream failures fail `ci-gate`
+  # explicitly rather than skipping it.
+  ci-gate:
+    needs: [ghostty-vt-linux, check]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Verify CI passed
+        run: |
+          echo "ghostty-vt-linux = ${{ needs.ghostty-vt-linux.result }}"
+          echo "check            = ${{ needs.check.result }}"
+          if [ "${{ needs.ghostty-vt-linux.result }}" != "success" ] || \
+             [ "${{ needs.check.result }}" != "success" ]; then
+            echo "::error::A required CI job did not succeed — blocking merge."
+            exit 1
+          fi
+          echo "CI gate passed: all required jobs succeeded."
