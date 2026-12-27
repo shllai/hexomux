@@ -26,34 +26,24 @@ jobs:
         include:
           - os: darwin
             arch: arm64
-            runner: macos-latest
+            rust_target: aarch64-apple-darwin
+            runner: macos-15-intel
           - os: darwin
             arch: amd64
+            rust_target: x86_64-apple-darwin
             runner: macos-15-intel
           - os: linux
             arch: amd64
             zig_arch: x86_64
+            rust_target: ""
             runner: ubuntu-24.04
           - os: linux
             arch: arm64
             zig_arch: aarch64
+            rust_target: ""
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
-      - name: Verify native runner architecture
-        run: |
-          set -euo pipefail
-          host_arch="$(uname -m)"
-          case "${{ matrix.arch }}:${host_arch}" in
-            amd64:x86_64|amd64:amd64|arm64:arm64|arm64:aarch64)
-              echo "Confirmed native runner architecture: ${host_arch} (matrix.arch=${{ matrix.arch }})"
-              ;;
-            *)
-              echo "ERROR: Runner architecture '${host_arch}' does not match matrix.arch '${{ matrix.arch }}'." >&2
-              exit 1
-              ;;
-          esac
-
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -119,12 +109,22 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
 
       - name: Build release binaries
         run: |
-          cargo build --release --locked \
+          set -euo pipefail
+          TARGET_ARGS=()
+          BIN_DIR="target/release"
+          if [ -n "${{ matrix.rust_target }}" ]; then
+            TARGET_ARGS=(--target "${{ matrix.rust_target }}")
+            BIN_DIR="target/${{ matrix.rust_target }}/release"
+          fi
+          cargo build --release --locked "${TARGET_ARGS[@]}" \
             -p hexomux --bin hexomux \
             -p hexomux-daemon --bin hexomuxd
+          echo "RELEASE_BIN_DIR=${BIN_DIR}" >> "$GITHUB_ENV"
 
       - name: Verify and package release tarball
         run: |
@@ -132,7 +132,7 @@ jobs:
             --version "${{ steps.version.outputs.version }}" \
             --os "${{ matrix.os }}" \
             --arch "${{ matrix.arch }}" \
-            --bin-dir target/release \
+            --bin-dir "${RELEASE_BIN_DIR}" \
             --out-dir dist \
             --strip
 

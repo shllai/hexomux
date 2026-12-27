@@ -70,7 +70,7 @@ assert "workflow_dispatch" in on_cfg, "release.yml must support workflow_dispatc
 matrix = rel["jobs"]["build"]["strategy"]["matrix"]["include"]
 platforms = {(m["os"], m["arch"], m["runner"]) for m in matrix}
 expected = {
-    ("darwin", "arm64", "macos-latest"),
+    ("darwin", "arm64", "macos-15-intel"),
     ("darwin", "amd64", "macos-15-intel"),
     ("linux", "amd64", "ubuntu-24.04"),
     ("linux", "arm64", "ubuntu-24.04-arm"),

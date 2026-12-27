@@ -122,10 +122,10 @@ just promote v0.2.0
 
 Every `v<ver>` GitHub Release publishes 5 assets:
 
-| Asset | Native Runner | Contents (archive root) |
+| Asset | Runner | Contents (archive root) |
 | --- | --- | --- |
-| `hexomux-<ver>-darwin-arm64.tar.gz` | `macos-latest` (`arm64`) | `hexomux`, `hexomuxd` |
-| `hexomux-<ver>-darwin-amd64.tar.gz` | `macos-15-intel` | `hexomux`, `hexomuxd` |
+| `hexomux-<ver>-darwin-arm64.tar.gz` | `macos-15-intel` (`aarch64-apple-darwin`) | `hexomux`, `hexomuxd` |
+| `hexomux-<ver>-darwin-amd64.tar.gz` | `macos-15-intel` (`x86_64-apple-darwin`) | `hexomux`, `hexomuxd` |
 | `hexomux-<ver>-linux-amd64.tar.gz` | `ubuntu-24.04` | `hexomux`, `hexomuxd` |
 | `hexomux-<ver>-linux-arm64.tar.gz` | `ubuntu-24.04-arm` | `hexomux`, `hexomuxd` |
 | `checksums.txt` | `ubuntu-24.04` | `LC_ALL=C sha256sum *.tar.gz` |

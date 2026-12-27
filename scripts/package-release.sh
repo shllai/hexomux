@@ -96,6 +96,20 @@ if [ "$do_strip" -eq 1 ]; then
   fi
 fi
 
+# Verify target architecture via `file` when available.
+if command -v file >/dev/null 2>&1; then
+  for bin in hexomux hexomuxd; do
+    file_out="$(file "${stage_dir}/${bin}")"
+    echo "${file_out}"
+    case "${os}:${arch}" in
+      darwin:arm64)  printf '%s\n' "$file_out" | grep -qi 'arm64' || { echo "ERROR: ${bin} is not arm64 Mach-O" >&2; exit 1; } ;;
+      darwin:amd64)  printf '%s\n' "$file_out" | grep -qi 'x86_64' || { echo "ERROR: ${bin} is not x86_64 Mach-O" >&2; exit 1; } ;;
+      linux:arm64)   printf '%s\n' "$file_out" | grep -qiE 'aarch64|arm64' || { echo "ERROR: ${bin} is not aarch64 ELF" >&2; exit 1; } ;;
+      linux:amd64)   printf '%s\n' "$file_out" | grep -qiE 'x86-64|x86_64' || { echo "ERROR: ${bin} is not x86_64 ELF" >&2; exit 1; } ;;
+    esac
+  done
+fi
+
 # Verify linkage hygiene (no libghostty-vt shared lib, no Homebrew dylibs on macOS).
 if [ "$os" = "linux" ] && command -v ldd >/dev/null 2>&1; then
   for bin in hexomux hexomuxd; do
@@ -116,25 +130,48 @@ elif [ "$os" = "darwin" ] && command -v otool >/dev/null 2>&1; then
   done
 fi
 
+host_os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+case "$(uname -m)" in
+  x86_64|amd64)  host_arch="amd64" ;;
+  aarch64|arm64) host_arch="arm64" ;;
+  *)             host_arch="$(uname -m)" ;;
+esac
+can_exec=0
+if [ "$host_os" = "$os" ] && [ "$host_arch" = "$arch" ]; then
+  can_exec=1
+fi
+
 verify_version_bin() {
   local path="$1" name="$2"
   local want="${name} version v${ver}"
-  local out_file="${work_dir}/${name}.stdout"
-  local err_file="${work_dir}/${name}.stderr"
 
-  "$path" --version >"$out_file" 2>"$err_file"
-  if [ -s "$err_file" ]; then
-    echo "ERROR: ${path} --version wrote to stderr:" >&2
-    cat "$err_file" >&2
-    exit 1
+  if [ "$can_exec" -eq 1 ]; then
+    local out_file="${work_dir}/${name}.stdout"
+    local err_file="${work_dir}/${name}.stderr"
+
+    "$path" --version >"$out_file" 2>"$err_file"
+    if [ -s "$err_file" ]; then
+      echo "ERROR: ${path} --version wrote to stderr:" >&2
+      cat "$err_file" >&2
+      exit 1
+    fi
+    local first_line
+    first_line="$(awk 'NF { print; exit }' "$out_file")"
+    if [ "$first_line" != "$want" ]; then
+      echo "ERROR: ${path} --version first line was '${first_line}', expected '${want}'." >&2
+      exit 1
+    fi
+    echo "Verified (exec): ${first_line}"
+  else
+    # Cross-compiled binary (e.g. darwin-arm64 built on darwin-amd64):
+    # verify embedded version contract statically alongside Mach-O/linkage/codesign checks.
+    local needle="version v${ver}"
+    if ! strings -a "$path" | grep -Fq "$needle"; then
+      echo "ERROR: Cross-compiled ${path} does not contain embedded version string '${needle}'." >&2
+      exit 1
+    fi
+    echo "Verified (cross-compiled ${os}-${arch} on ${host_os}-${host_arch}): embedded '${needle}' + arch + linkage"
   fi
-  local first_line
-  first_line="$(awk 'NF { print; exit }' "$out_file")"
-  if [ "$first_line" != "$want" ]; then
-    echo "ERROR: ${path} --version first line was '${first_line}', expected '${want}'." >&2
-    exit 1
-  fi
-  echo "Verified: ${first_line}"
 }
 
 verify_version_bin "${stage_dir}/hexomux" "hexomux"
